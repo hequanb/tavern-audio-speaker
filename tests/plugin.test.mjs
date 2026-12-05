@@ -8,7 +8,7 @@ const manifest=JSON.parse(await readFile(new URL('../manifest.json',import.meta.
 const entry=new URL('../'+manifest.js,import.meta.url);
 const code=await readFile(entry,'utf8');
 const api=new Function(code.slice(0,code.indexOf('export function onActivate'))+
-    '\nreturn {openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings};')();
+    '\nreturn {openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection};')();
 
 test('SillyTavern can import the manifest entry and resolve each lifecycle hook',async()=>{
     const module=await import(entry.href);
@@ -54,6 +54,27 @@ test('saved character reference audio round-trips in a profile ZIP',async()=>{
     assert.equal(profiles[0].bindings[service].referenceAudio,referenceAudio);
 });
 
+test('editable narrator personality and notes survive save and profile export',async()=>{
+    const context={extensionSettings:{},saveSettingsDebounced(){}};
+    const settings=()=>api.readSettings(context);
+    const narrator=api.voicePresets.find(p=>p.id==='narrator');
+    const inputs=new Map();
+    const panel={ownerDocument:{createElement:()=>({append(input){inputs.set(this.textContent,input);}})},querySelector:()=>({before(){}})};
+    const editor=api.attachVoiceFields(panel,settings,()=>api.readerDefaults);
+    const previous=api.resolveVoicePreset(settings(),narrator);
+    editor.editProfile(previous);
+    const personality=inputs.get('角色性格'),notes=inputs.get('补充角色设定');
+    assert.ok(!personality.disabled && !notes.disabled);
+    personality.value='疏朗沉稳';personality.oninput();notes.value='擅长讲述旧事。';
+    const profile=await editor.saveProfile(previous,previous,{guideOnly:true});
+    api.saveVoicePreset(context,narrator,profile,true);
+    const saved=api.resolveVoicePreset(settings(),narrator);
+    editor.editProfile(saved);
+    assert.deepEqual([personality.value,notes.value],['疏朗沉稳','擅长讲述旧事。']);
+    const file=await api.readProfileSettings(api.exportProfileSettings([],settings().voicePresets,null));
+    assert.deepEqual([file.presets.narrator.personalityOverride,file.presets.narrator.roleNotes],[personality.value,notes.value]);
+});
+
 test('a client in the SillyTavern page sends one ordered round through the host event bus',async()=>{
     const bus=new EventEmitter(),received=[],type='aistudio-tts:live-meeting:v1';
     bus.on(type,data=>{
@@ -68,4 +89,10 @@ test('a client in the SillyTavern page sends one ordered round through the host 
     speech.close();
     assert.deepEqual(received.map(d=>d.phase),['open','round','read','read','close']);
     assert.deepEqual(received.filter(d=>d.phase==='read').map(d=>d.anchor),[0,1]);
+});
+
+test('voice design uses the voice description and omits raw drafting notes',()=>{
+    const character={voiceTarget:'女声',voiceGuide:{basis:'只给起草模型的资料'},dossier:{}};
+    assert.equal(api.voiceDesignDirection(character,'年长女性旁白','从容'),'声音描述：年长女性旁白\n日常语气：从容');
+    assert.equal(api.voiceDesignDirection(character,'低沉沙哑',''),'声音描述：女声，低沉沙哑');
 });

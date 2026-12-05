@@ -73,6 +73,7 @@ function writeSettings(context, update) {
 }
 
 // These identities belong to the plugin and are shared across character cards.
+let builtInNarrator;
 const voicePresets = [
     { id:'narrator', name:'旁白', tag:'', voice:'Charon', instructions:'用自然、沉稳的叙述口吻朗读，随句意停顿。' },
     { id:'male', name:'默认男声', tag:'UNKNOWN|男声', voice:'Puck', instructions:'用自然的男声说话，语速适中。' },
@@ -97,6 +98,12 @@ function speakerPreset(name = '') {
 function resolveVoicePreset(settings, preset, config = settings.reader?.services?.[voiceService(settings)]) {
     const saved = settings.voicePresets?.[preset.id];
     const binding = saved?.bindings?.[voiceService(settings)];
+    const factory = preset.id === 'narrator' ? builtInNarrator : undefined;
+    const configuredVoice = config?.[preset.id];
+    const voiceGuide = saved?.voiceGuide ?? factory?.voiceGuide;
+    const reference = !binding && !configuredVoice && factory?.reference && acceptsVoiceReference(settings, config || {})
+        ? {...factory.reference, builtInReference:true}
+        : undefined;
     let factoryVoice = settings.voice;
     const stockSpeech=Object.values(config?.speechWorkflow?.graph||{}).some(n=>n.class_type==='LoadAudio' && n.inputs?.audio==='tavern-narrator.wav');
     const roundNodes=Object.values(config?.roundWorkflow?.graph||{});
@@ -109,11 +116,14 @@ function resolveVoicePreset(settings, preset, config = settings.reader?.services
     else if (isLocalVoxCPM(settings)) factoryVoice = preset.id;
     else if (/^gemini-/i.test(settings.model)) factoryVoice = preset.voice;
     return {
-        presetId: preset.id, name: preset.name, aliases: [],voiceTarget:saved?.voiceTarget || '',
-        instructions: saved?.instructions ?? preset.instructions,
-        ...(saved?.voiceGuide && {voiceGuide:saved.voiceGuide}),
-        language: saved?.language ?? '',
-        voice: config?.[preset.id] || factoryVoice,
+        presetId: preset.id, name: preset.name, aliases: [],voiceTarget:saved?.voiceTarget ?? factory?.voiceTarget ?? '',
+        instructions: saved?.instructions ?? factory?.instructions ?? preset.instructions,
+        personalityOverride: saved?.personalityOverride || '',
+        roleNotes: saved?.roleNotes || '',
+        ...(voiceGuide && {voiceGuide}),
+        language: saved?.language ?? factory?.language ?? '',
+        voice: configuredVoice || factoryVoice,
+        ...reference,
         ...binding,
     };
 }
@@ -125,6 +135,8 @@ function saveVoicePreset(context, preset, profile,guideOnly=false) {
     const binding = profile.bindings?.[key] ?? { voice:profile.voice };
     writeSettings(context, { voicePresets: { ...settings.voicePresets, [preset.id]: {
         instructions: profile.instructions, language: profile.language ?? saved?.language ?? '',voiceTarget:profile.voiceTarget ?? saved?.voiceTarget ?? '',
+        personalityOverride: profile.personalityOverride ?? saved?.personalityOverride ?? '',
+        roleNotes: profile.roleNotes ?? saved?.roleNotes ?? '',
         ...(profile.voiceGuide && {voiceGuide:profile.voiceGuide}),
         bindings: guideOnly?{...saved?.bindings}:{ ...saved?.bindings, [key]: { ...saved?.bindings?.[key], ...binding } },
     } } });
@@ -459,7 +471,7 @@ function mount(container, getContext, startStory, version) {
         writeSettings(getContext(), { profiles: [...currentPeers, profile] });
         refreshProfiles();
         ui.edit.value = ui.speaker.value = 'actor:' + name;
-        if (designed) ui.edit.onchange();
+        ui.edit.onchange();
         say('已保存「' + name + '」的音色和语气。');
         return true;
     }

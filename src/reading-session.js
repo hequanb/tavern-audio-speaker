@@ -32,7 +32,76 @@ function voiceFor(segment, settings, cfg) {
     return binding || { voice:settings.voice, language:profile?.language, instructions:profile?.instructions, voiceGuide:profile?.voiceGuide };
 }
 
-function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossierChange) {
+function attachReferencePlayback(doc, before, {key,stopAudio}={}) {
+    const play=doc.createElement('button');
+    play.type='button';
+    play.className='menu_button aistudio-reference-play';
+    play.textContent='播放原始参考录音';
+    play.hidden=true;
+    const audio=doc.createElement('audio');
+    audio.className='aistudio-reference-audio';
+    audio.ariaLabel='原始参考录音';
+    audio.controls=true;
+    audio.hidden=true;
+    const status=doc.createElement('p');
+    status.role='status';
+    before.before(play,audio,status);
+    let reference,request,objectUrl;
+    function stop(){
+        request?.abort();
+        request=undefined;
+        if(objectUrl){
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+            URL.revokeObjectURL(objectUrl);
+            objectUrl=undefined;
+        }
+        audio.hidden=true;
+        play.disabled=false;
+        status.textContent='';
+    }
+    play.onclick=async()=>{
+        if(!reference)return;
+        const {binding,path,current}=reference;
+        stopAudio?.();
+        stop();
+        const task=new AbortController();
+        request=task;
+        play.disabled=true;
+        status.textContent='正在读取参考录音…';
+        try{
+            let blob;
+            if(binding.referenceAudio){
+                const bytes=Uint8Array.from(atob(binding.referenceAudio),c=>c.charCodeAt(0));
+                blob=new Blob([bytes],{type:voiceAudioTypes[audioExtension(bytes,binding)]});
+            }else{
+                const token=await key?.(current);
+                task.signal.throwIfAborted();
+                blob=await readComfyReference(current,path,token,task.signal);
+            }
+            if(request!==task)return;
+            objectUrl=URL.createObjectURL(blob);
+            audio.src=objectUrl;
+            audio.hidden=false;
+            status.textContent='';
+            await audio.play();
+        }catch(error){
+            if(request!==task)return;
+            status.textContent=error.name==='NotAllowedError' ? '请点击录音播放器上的播放键。' :
+                error.name==='NotSupportedError' ? '浏览器无法播放这段参考录音。' : error.message;
+        }finally{
+            if(request===task){request=undefined;play.disabled=false;}
+        }
+    };
+    return {stop,select(binding,path,current){
+        stop();
+        reference=(binding?.referenceAudio || path)?{binding,path,current}:undefined;
+        play.hidden=!reference;
+    }};
+}
+
+function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossierChange, referenceOptions) {
     const button = panel.querySelector('[data-field="saveProfile"]');
     function field(label,type) {
         const row = panel.ownerDocument.createElement('label');
@@ -54,7 +123,32 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
     const archive=field('用于声音设计的人物档案','textarea'), notes=field('补充角色设定','textarea');
     archive.readOnly=true;archive.rows=5;archive.placeholder='选定人物后读取游戏档案；资料暂缺时可在下方补充。';
     notes.rows=3;notes.maxLength=3000;notes.placeholder='写这个人长期的身份、经历、说话方式或典型台词。保存后，声线设计和商议提取都会参考。';
-    const lang=field('默认语言','text'), reference=field('参考录音（当前服务）','file'), referenceText=field('参考录音原文','text');
+    const lang=field('默认语言','text');
+    const doc=panel.ownerDocument;
+    const referenceStatus=doc.createElement('p');
+    referenceStatus.className='aistudio-reading-hint aistudio-reference-status';
+    referenceStatus.role='status';
+    const reference=doc.createElement('input');
+    reference.type='file';
+    reference.accept='audio/*';
+    reference.hidden=true;
+    const chooseReference=doc.createElement('button');
+    chooseReference.type='button';
+    chooseReference.className='menu_button';
+    chooseReference.textContent='选择新的参考录音';
+    chooseReference.onclick=()=>reference.click();
+    const pendingReference=doc.createElement('p');
+    pendingReference.className='aistudio-reading-hint aistudio-reference-pending';
+    pendingReference.role='status';
+    reference.onchange=()=>{
+        const file=reference.files?.[0];
+        pendingReference.textContent=file ? '待保存：'+file.name+'。点「保存角色音色」后生效。' : '';
+        pendingReference.hidden=!file;
+    };
+    button.before(referenceStatus);
+    const referencePlayback=attachReferencePlayback(doc,button,referenceOptions);
+    button.before(chooseReference,reference,pendingReference);
+    const referenceText=field('参考录音原文','text');
     const nameInput=panel.querySelector('[data-field="name"]');
     gender.maxLength=80;gender.placeholder='自动读取人物档案，也可手填；未注明可留空';
     let genderSource='',customPersonality=false,dossier={}, lookupId, lookup, revision=0;
@@ -93,10 +187,28 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
         return characterDraft();
     }
     actorId.placeholder='宿主传入已绑定的标识时，优先按标识选声';
-    reference.accept='audio/*';
+    function showReference(profile,binding,current) {
+        const prefix='当前服务参考录音：';
+        const audioName=binding?.referenceName?.trim();
+        const path=current.transport==='comfy' && comfyReferencePath(binding?.voice);
+        referencePlayback.select(binding,path,current);
+        if(binding?.referenceAudio){
+            const source=binding.builtInReference?'内置':'已保存';
+            referenceStatus.textContent=prefix+source+(audioName?'「'+audioName+'」':'录音');
+        }else if(path){
+            referenceStatus.textContent=prefix+'ComfyUI 文件「'+path+'」';
+        }else{
+            const bindings=profile?.bindings || current.voicePresets?.[profile?.presetId]?.bindings || {};
+            const savedElsewhere=Object.values(bindings).some(voice=>voice.referenceAudio);
+            referenceStatus.textContent=prefix+(savedElsewhere?'录音已绑定到其他服务':'尚未绑定');
+        }
+    }
     async function readBinding(voice, previous, current, useDefault=false) {
-        const existing=bindVoice(previous,current)||{};
-        const binding={voice,referenceText:referenceText.value.trim(),
+        const previousBinding=bindVoice(previous,current);
+        const replaceDefault=previousBinding?.builtInReference && voice;
+        const existing=replaceDefault ? {} : previousBinding || {};
+        const transcript=referenceText.value.trim();
+        const binding={voice,referenceText:replaceDefault && transcript===previousBinding.referenceText?'':transcript,
             referenceAudio:existing.referenceAudio,referenceType:existing.referenceType,referenceName:existing.referenceName};
         if(existing.designDescription) binding.designDescription=existing.designDescription;
         const file=reference.files?.[0];
@@ -119,6 +231,7 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
     }
     return {
         characterInputs:[gender,voiceTarget,personality,notes,lang,actorId],characterDraft,readCharacter,
+        stopReference:referencePlayback.stop,
         setVoiceTarget(value){voiceTarget.value=value;},
         editProfile(profile) {
             actorId.disabled=Boolean(profile?.presetId);
@@ -126,15 +239,20 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
             revision++;lookup=lookupId=undefined;
             gender.disabled=Boolean(profile?.presetId);
             voiceTarget.value=profile?.voiceTarget || '';
-            personality.disabled=notes.disabled=archive.disabled=gender.disabled;
+            archive.disabled=gender.disabled;
             dossier=speakerDossier(profile?.dossier);showArchive();notes.value=profile?.roleNotes || '';
             customPersonality=Boolean(profile?.personalityOverride);
             personality.value=profile?.personalityOverride || dossier.personality || '';
             gender.value=profile?.gender || '';
             genderSource=gender.value ? profile.genderSource || 'manual' : '';
             syncDossier();
-            lang.value=profile?.language||''; reference.value='';
-            referenceText.value=bindVoice(profile,settings())?.referenceText||'';
+            const current=settings(),binding=bindVoice(profile,current);
+            lang.value=profile?.language||'';
+            reference.value='';
+            pendingReference.textContent='';
+            pendingReference.hidden=true;
+            referenceText.value=binding?.referenceText||'';
+            showReference(profile,binding,current);
         },
         async previewProfile(draft,previous,current) {
             return {...draft,language:lang.value.trim(),...await readBinding(draft.voice,previous,current,true)};
@@ -144,10 +262,7 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
             const identity=actorId.value.trim();
             if(identity && (identity.length>128 || s.profiles.some(p=>p.name!==previous?.name && p.actorId===identity)))throw new Error('人物标识过长或已绑定到其他角色。');
             const language=lang.value.trim();
-            profile={...profile,voiceTarget:voiceTarget.value || ''};
-            if(!gender.disabled){
-                profile={...profile,...await readCharacter()};
-            }
+            profile={...profile,...await readCharacter()};
             if(designed?.guideOnly || (!designed && !profile.voice && !reference.files?.[0] && !bindVoice(previous,s)))
                 return {...profile,actorId:identity,language};
             const binding=designed ? designed.binding : await readBinding(profile.voice,previous,s);

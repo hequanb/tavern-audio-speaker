@@ -183,6 +183,29 @@ function combineSpeechGraphs(graphs,output) {
     return {graph,outputs};
 }
 
+function comfyReferencePath(voice) {
+    return /\.(wav|flac|mp3|ogg|m4a|aac|webm)$/iu.test(voice || '') ? voice : '';
+}
+
+const voiceAudioTypes={wav:'audio/wav',flac:'audio/flac',mp3:'audio/mpeg',ogg:'audio/ogg',m4a:'audio/mp4',
+    aac:'audio/aac',webm:'audio/webm',opus:'audio/opus',aiff:'audio/aiff'};
+
+async function readComfyReference(settings,path,key,signal) {
+    const parts=path.replaceAll('\\','/').split('/');
+    if(parts.some(part=>!part || part==='.' || part==='..') || /^[a-z]:/iu.test(parts[0]))
+        throw new Error('请填写 ComfyUI input 目录下的相对文件路径。');
+    const filename=parts.pop();
+    const query=new URLSearchParams({filename,type:'input',subfolder:parts.join('/')});
+    const response=await fetch(comfyServer(settings.endpoint)+'/view?'+query,{
+        credentials:'omit',redirect:'error',headers:extractionAuth(key),
+        signal:AbortSignal.any([signal,AbortSignal.timeout(30000)]),
+    });
+    if(!response.ok)throw new Error('读取 ComfyUI 参考录音失败（HTTP '+response.status+'）。');
+    const blob=await response.blob();
+    if(!blob.size)throw new Error('ComfyUI 返回了空的参考录音。');
+    return blob.slice(0,blob.size,voiceAudioTypes[filename.split('.').pop().toLowerCase()]);
+}
+
 function callComfyWorkflow(flow,args) {
     const stage=args.design?'comfy.design':args.round?'comfy.round':args.batch?'comfy.batch':'comfy.speech';
     return traceDiagnostic(stage,()=>runComfyWorkflow(flow,args),{items:args.batch?.length || args.round?.lines?.length || 1});
@@ -207,7 +230,7 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,key
     const uploaded=new Map();
     async function referenceFile(profile){
         const voice=profile.voice || settings.voice || '';
-        if(!profile.referenceAudio)return /\.(wav|flac|mp3|ogg|m4a|aac|webm)$/iu.test(voice)?voice:'';
+        if(!profile.referenceAudio)return comfyReferencePath(voice);
         if(uploaded.has(profile.referenceAudio))return uploaded.get(profile.referenceAudio);
         const raw=Uint8Array.from(atob(profile.referenceAudio),c=>c.charCodeAt(0));
         const head=String.fromCharCode(...raw.subarray(0,4));
@@ -286,8 +309,7 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,key
             const query=new URLSearchParams({filename:file.filename,type:file.type||'output',subfolder:file.subfolder||''});
             const blob=await (await call('/view?'+query)).blob();
             if(!blob.size)throw new Error('ComfyUI 返回了空音频。');
-            const mime={wav:'audio/wav',flac:'audio/flac',mp3:'audio/mpeg',ogg:'audio/ogg',m4a:'audio/mp4',aac:'audio/aac',webm:'audio/webm'};
-            return blob.slice(0,blob.size,mime[file.filename.split('.').pop().toLowerCase()]);
+            return blob.slice(0,blob.size,voiceAudioTypes[file.filename.split('.').pop().toLowerCase()]);
         }
         const readOutput=id=>traceDiagnostic('comfy.output',()=>audioFile(id));
         if(!batch)return await readOutput(outputs[0]);

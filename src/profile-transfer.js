@@ -64,7 +64,7 @@ function isVoiceServiceKey(key) {
 
 function portableProfile(source,preset=false) {
     if(!isProfileRecord(source))throw new Error('文件里有无法识别的人物设定。');
-    const profile=profileText(source,['instructions','language','voiceTarget']);
+    const profile=profileText(source,['instructions','language','voiceTarget','personalityOverride','roleNotes']);
     if(isProfileRecord(source.voiceGuide)){
         profile.voiceGuide=profileText(source.voiceGuide,['basis','description','dailyTone','origin']);
     }
@@ -80,7 +80,7 @@ function portableProfile(source,preset=false) {
     const aliases=Array.isArray(source.aliases)?source.aliases.filter(alias=>typeof alias==='string' && alias.trim()).map(alias=>alias.trim()):[];
     const actorId=typeof source.actorId==='string'?source.actorId.trim():'';
     if(actorId.length>128)throw new Error('文件里有人物标识超过 128 个字符。');
-    return {...profile,...profileVoiceBinding(source),...profileText(source,['gender','genderSource','personalityOverride','roleNotes']),
+    return {...profile,...profileVoiceBinding(source),...profileText(source,['gender','genderSource']),
         name,aliases,...(actorId && {actorId}),...(isProfileRecord(source.dossier) && {dossier:speakerDossier(source.dossier)})};
 }
 

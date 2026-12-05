@@ -14,7 +14,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         const runtime={cfg:configPanel.config(),settings:settings(),signal:new AbortController().signal};
         const people=await meetingActors([{name,speakerId}],runtime,ctx,floor);
         return people[0]?.archive;
-    },()=>design.refreshDirection());
+    },()=>design.refreshDirection(),{key,stopAudio(){stop();stopPreview();}});
     const workflowEditor=attachWorkflowEditor(panel,getContext,()=>{stop();stopPreview();refreshProfiles(true);},workflows);
     const design=attachVoiceDesign(panel,{settings,config:configPanel.config,getContext,key,saveEditedProfile,draftGuide,
         character:profileFields,
@@ -35,6 +35,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
     function stop(message='',keepAhead=false){
         if(!keepAhead){dropAhead();pendingStory=null;}
         design.pause();
+        profileFields.stopReference();
         live?.close();
         clearTimeout(scrollTimer);
         if(!active)return;
