@@ -1,0 +1,51 @@
+[data-extension-id="aistudio-tts-base"] {
+    margin-block: 0.5rem;
+}
+
+[data-extension-id="aistudio-tts-base"] summary {
+    cursor: pointer;
+    font-weight: bold;
+}
+
+[data-extension-id="aistudio-tts-base"] .aistudio-tts-body {
+    display: grid;
+    gap: 0.7rem;
+    padding: 0.5rem;
+}
+
+[data-extension-id="aistudio-tts-base"] label {
+    display: block;
+    margin-block: 0.45rem;
+}
+
+[data-extension-id="aistudio-tts-base"] .aistudio-reading-hint,
+[data-extension-id="aistudio-tts-base"] .aistudio-preset-list p {
+    margin: .3em 0 .7em;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+[data-extension-id="aistudio-tts-base"] details details {
+    margin-block: .4em;
+    padding-inline-start: .55em;
+    border-inline-start: 1px solid currentColor;
+}
+
+[data-extension-id="aistudio-tts-base"] label > :is(input, textarea, select),
+[data-extension-id="aistudio-tts-base"] audio {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+}
+
+[data-extension-id="aistudio-tts-base"] .aistudio-tts-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+[data-extension-id="aistudio-tts-base"] [hidden],
+[data-extension-id="aistudio-tts-base"] [role="status"]:empty {
+    display: none;
+}

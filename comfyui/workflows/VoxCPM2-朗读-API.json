@@ -1,0 +1,10 @@
+{
+  "1": {"class_type":"RunningHub_VoxCPM_LoadModel","inputs":{"model_name":"VoxCPM2","optimize":false,"lora_name":"None"}},
+  "2": {"class_type":"RunningHub_VoxCPM_Generate","inputs":{
+    "model":["1",0],"text":"{{text}}","control_instruction":"{{tone}}","reference_audio":["4",0],
+    "reference_audio_text":"","seed":42,"cfg_value":2,"inference_steps":10,"ultimate_clone":false,
+    "normalize_text":false,"denoise_reference":false,"max_len":4096,"retry_badcase":true
+  }},
+  "3": {"class_type":"PreviewAudio","inputs":{"audio":["2",0]}},
+  "4": {"class_type":"LoadAudio","inputs":{"audio":"tavern-narrator.wav"}}
+}

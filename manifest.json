@@ -1,0 +1,17 @@
+{
+  "display_name": "Tavern Audio Speaker",
+  "loading_order": 10,
+  "dependencies": [],
+  "js": "index.js",
+  "author": "bryan",
+  "version": "0.5.31",
+  "auto_update": false,
+  "hooks": {
+    "activate": "onActivate",
+    "disable": "onDeactivate",
+    "delete": "onDeactivate"
+  },
+  "css": "style.css",
+  "minimum_client_version": "1.19.1",
+  "homePage": "https://github.com/hequanb/tavern-audio-speaker"
+}

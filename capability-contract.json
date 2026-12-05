@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "minimum": {
+    "sillytavern": "1.19.1",
+    "tavernHelper": null
+  },
+  "requirements": [
+    {
+      "id": "host-context",
+      "owner": "sillytavern",
+      "symbol": "SillyTavern.getContext",
+      "required": true,
+      "fallback": null
+    }
+  ]
+}

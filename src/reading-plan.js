@@ -1,0 +1,251 @@
+export function publishedStory(raw) {
+    const content = /<content(?:\s[^>]*)?>([\s\S]*?)(?:<\/content\s*>|$)/iu.exec(raw)?.[1] ?? raw;
+    // Only narration and inline typography belong in a reading request. Non-prose
+    // metadata may contain nested blocks.
+    const hidden = [];
+    let plain = '', position = 0;
+    for (const tag of content.matchAll(/<(\/?)([\p{L}_][\p{L}\p{N}_:-]*)(?:\s[^<>]*?)?\s*(\/?)>/gu)) {
+        if (!hidden.length) plain += content.slice(position, tag.index);
+        position = tag.index + tag[0].length;
+        const name = tag[2].toLowerCase();
+        if (tag[1]) {
+            const closing = hidden.lastIndexOf(name);
+            if (closing >= 0) hidden.length = closing;
+            if (!hidden.length && /^(p|div|li|blockquote)$/u.test(name)) plain += '\n';
+        } else if (name === 'br') {
+            if (!hidden.length) plain += '\n';
+        } else if (!tag[3] && !/^(?:content|p|div|span|b|strong|i|em|ruby|u|li|ol|ul|blockquote|a|img|hr)$/u.test(name)) {
+            hidden.push(name);
+        }
+    }
+    if (!hidden.length) plain += content.slice(position);
+    const pieces = [];
+    const add = (name, text) => {
+        text = text.replace(/^[ \t]*(?:#{1,6}|>)\s+/gmu,'').replace(/\*\*([^*]+)\*\*/gu,'$1').trim();
+        if (text) pieces.push({ name, text });
+    };
+    for (const line of plain.split(/\r?\n/u)) {
+        let from = 0;
+        for (const match of line.matchAll(/\[(UNKNOWN\|(?:男声|女声)|[^|[\]\n]{1,40})\|([^|[\]]+?)\]/gu)) {
+            add('',line.slice(from,match.index));
+            const who = match[1].trim();
+            add(who,match[2]);
+            from = match.index + match[0].length;
+        }
+        add('',line.slice(from));
+    }
+    return pieces;
+}
+
+export function readingUnits(pieces) {
+    const units = [];
+    for (const [anchor, piece] of pieces.entries()) {
+        const push = (text, offset, dialogue) => {
+            if (text.trim()) units.push({ anchor, offset, text, name: piece.name || '', dialogue });
+        };
+        if (piece.name) {
+            push(piece.text, 0, true);
+            continue;
+        }
+        // Unquoted speech introduced by a verb and colon ends at its first
+        // sentence boundary. Keep the attribution and the following prose.
+        function prose(text, base) {
+            let end = 0;
+            for (const m of text.matchAll(/(?:说(?:道)?|问(?:道)?|答(?:道)?|喊(?:道)?|叫(?:道)?|嚷(?:道)?|回应|提醒)[：:][ \t]*([^。！？!?；;\n]+[。！？!?；;]*)/gu)) {
+                const start = m.index + m[0].length - m[1].length;
+                push(text.slice(end,start), base+end, false);
+                push(m[1], base+start, true);
+                end = start + m[1].length;
+            }
+            push(text.slice(end),base+end,false);
+        }
+        let offset = 0;
+        for (const quote of piece.text.matchAll(/“[^”]+”|「[^」]+」|『[^』]+』|"[^"\n]+"/gu)) {
+            prose(piece.text.slice(offset, quote.index), offset);
+            push(quote[0], quote.index, true);
+            offset = quote.index + quote[0].length;
+        }
+        prose(piece.text.slice(offset), offset);
+    }
+    return units;
+}
+
+export function splitSpeech(text, limit, keepWhitespace=false) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('单次字符数必须为正整数。');
+    const parts = [];
+    let current = [];
+    for (const sentence of text.match(/[^。！？!?；;\n]+[。！？!?；;\n]*|[。！？!?；;\n]+/gu) || []) {
+        const chars = Array.from(sentence);
+        if (current.length && current.length + chars.length > limit) {
+            parts.push(current.join(''));
+            current = [];
+        }
+        for (const ch of chars) {
+            if (current.length === limit) {
+                parts.push(current.join(''));
+                current = [];
+            }
+            current.push(ch);
+        }
+    }
+    if (current.length) parts.push(current.join(''));
+    return keepWhitespace ? parts : parts.filter(part => part.trim());
+}
+
+export function readPath(object, path) {
+    let value = object;
+    for (const key of path.split('.').filter(Boolean)) {
+        if (!value || !Object.hasOwn(value, key)) return undefined;
+        value = value[key];
+    }
+    return value;
+}
+
+function peopleTable(variables, path) {
+    const address=path.trim();
+    if(!address || address.split('.').some(key=>!key))return null;
+    const value = readPath(variables,address);
+    return value && typeof value === 'object' ? value : null;
+}
+
+function designVoiceTarget(character,presetId) {
+    if(['女声','男声','中性声线'].includes(character.voiceTarget))return character.voiceTarget;
+    if(presetId==='female')return '女声';
+    if(presetId==='male')return '男声';
+    const gender=String(character.gender || '').normalize('NFKC').trim().toLowerCase();
+    if(/^(?:女|女性|女声|女性角色|female|woman|f|♀)$/u.test(gender))return '女声';
+    if(/^(?:男|男性|男声|男性角色|male|man|m|♂)$/u.test(gender))return '男声';
+    return '';
+}
+
+function characterGender(local, fromArchive) {
+    const archived=typeof fromArchive==='string' ? fromArchive.trim().slice(0,80) : '';
+    if(local?.gender && local.genderSource!=='archive')return local.gender;
+    return archived || local?.gender || '';
+}
+
+function guestVoice(name,person,suggestion){
+    if(name==='UNKNOWN|男声' || name==='默认男声')return 'UNKNOWN|男声';
+    if(name==='UNKNOWN|女声' || name==='默认女声')return 'UNKNOWN|女声';
+    const target=designVoiceTarget({voiceTarget:person?.voiceTarget,gender:person?.profile?.gender});
+    if(target)return target==='中性声线'?'UNKNOWN':'UNKNOWN|'+target;
+    // Only an explicit descriptive speaker label counts here. A name, profession
+    // or mention of someone else in the dialogue does not identify this voice.
+    const label=String(name||'').trim().replace(/^(?:(?:一位|一名|一个|路过|过路|陌生|无名|神秘|年轻|年迈)的?)*/u,'');
+    const match=/^([男女])(?:声|子|人|孩(?:子)?|性|路人|旅人|旅客|客人|守卫|侍卫|村民|摊主|商贩|店员)$/u.exec(label);
+    if(match)return 'UNKNOWN|'+match[1]+'声';
+    return suggestion==='UNKNOWN|男声' || suggestion==='UNKNOWN|女声' ? suggestion : 'UNKNOWN';
+}
+
+function conflictsWithVoiceTarget(target,description) {
+    const male=/男声|男[高中低]音|男性嗓音|\bmale voice\b/iu.test(description);
+    const female=/女声|女[高中低]音|女性嗓音|\bfemale voice\b/iu.test(description);
+    return target==='女声' && male || target==='男声' && female || target==='未指定' && (male || female);
+}
+
+export function candidatePeople(variables, path, units, profiles) {
+    const body = units.map(unit => unit.name + ' ' + unit.text).join('\n');
+    const table = peopleTable(variables, path) || {};
+    const candidates = new Map();
+    const add = (name, data) => {
+        if (!name || candidates.has(name)) return;
+        const info = data && typeof data === 'object' ? data : {};
+        const local=profiles.find(p=>p.name===name);
+        const gender=characterGender(local,info.gender || info.性别);
+        candidates.set(name, { name, identity: String(info.identity || info.relationship || info.身份 || '').slice(0,120),
+            aliases: local?.aliases || [],...(gender && {gender}) });
+    };
+    const byName = Array.isArray(table)
+        ? Object.fromEntries(table.filter(p=>typeof (p?.姓名 || p?.name)==='string').map(p=>[p.姓名 || p.name,p]))
+        : table;
+    for (const unit of units) if (unit.name) add(unit.name, byName[unit.name]);
+    for (const [name, data] of Object.entries(byName)) {
+        if (name && body.includes(name)) add(name, data);
+    }
+    for (const p of profiles) if ([p.name, ...p.aliases].some(n => n && body.includes(n))) add(p.name, byName[p.name]);
+    return [...candidates.values()];
+}
+
+export function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=null) {
+    const rows = new Map();
+    for (const row of answer) {
+        if (!Number.isInteger(row?.id) || row.id < 0 || row.id >= units.length || rows.has(row.id)) {
+            throw new Error('提取结果的段号有误，请重试。');
+        }
+        rows.set(row.id, row);
+    }
+    const known = new Set(candidates.map(person => person.name));
+    function resolve(unit, row) {
+        const actor = typeof row.speaker === 'string' ? row.speaker.trim().slice(0,64) : '';
+        const named = actor && (known.has(actor) || units.some(u => u.text.includes(actor) || u.name === actor));
+        const anonymous = ['UNKNOWN|男声','UNKNOWN|女声','UNKNOWN'].includes(actor);
+        const dialogue = unit.dialogue || Boolean(actor && actor !== '旁白');
+        let speaker = unit.name || (dialogue ? (anonymous || named ? actor : 'UNKNOWN') : '');
+        if(meeting && (['transient','uncertain'].includes(row.cast) || (!row.cast && anonymous))){
+            const dossier=candidates.find(c=>(c.name===unit.name || c.signature===unit.name) && c.speakerId===unit.speakerId);
+            if(!dossier?.bound && !dossier?.profile?.companion){
+                speaker=guestVoice(unit.name,dossier,actor);
+            }
+        }
+        if (/^(?:一个|一名|一位)?(?:陌生|无名|神秘)?(?:男人|男子|男声)$/u.test(speaker)) speaker='UNKNOWN|男声';
+        if (/^(?:一个|一名|一位)?(?:陌生|无名|神秘)?(?:女人|女子|女声)$/u.test(speaker)) speaker='UNKNOWN|女声';
+        if (/^(?:陌生人|未知|不明声音|某人)$/u.test(speaker)) speaker=anonymous ? actor : 'UNKNOWN';
+        const aliasFor=unit.name && actor !== unit.name && known.has(actor) && !speaker.startsWith('UNKNOWN') ? actor : '';
+        const summary = typeof row.summary === 'string' ? row.summary.trim() : '';
+        const canShorten = mode === 'summary' && !dialogue && !/[“”「」『』"]/u.test(unit.text) && summary && summary.length < unit.text.length;
+        let guide;
+        if(guideBooks && row.cast==='recurring' && !aliasFor && speaker && !speaker.startsWith('UNKNOWN') && speaker!=='旁白'){
+            const who=candidates.find(c=>(c.name===speaker || c.signature===speaker) && c.speakerId===unit.speakerId);
+            const g=row.voiceGuide;
+            if(who && who.guideOrigin!=='manual' && typeof g?.basis==='string' && typeof g.description==='string' && typeof g.dailyTone==='string'){
+                const evidence=g.basis.trim();
+                const material=[who.roleNotes,...Object.values(who.profile||{}),...guideBooks.filter(b=>b.speaker===who.name && b.speakerId===who.speakerId).map(b=>b.text)];
+                const target=designVoiceTarget({gender:who.profile?.gender,voiceTarget:who.voiceTarget});
+                if(evidence.length>=2 && evidence.length<=240 && material.some(v=>typeof v==='string' && v.includes(evidence)) && g.description.trim() && g.dailyTone.trim()
+                    && (!target || !g.voiceTarget || target===g.voiceTarget) && !conflictsWithVoiceTarget(target,g.description)){
+                    const description=(target && !g.description.trim().startsWith(target) ? target+'。' : '')+g.description.trim();
+                    guide={basis:evidence,description:description.slice(0,500),dailyTone:g.dailyTone.trim().slice(0,240),origin:'auto'};
+                }
+            }
+        }
+        return { ...unit, speaker, aliasFor,...(guide && {voiceGuide:guide}), text: canShorten ? summary : unit.text,
+            language: String(row.language || '').slice(0,32), tone: String(row.tone || '').slice(0,100) };
+    }
+    return units.flatMap((unit,id) => {
+        const row = rows.get(id) || {};
+        if (unit.dialogue || !Array.isArray(row.parts)) return [resolve(unit,row)];
+        // Accept finer model boundaries only when every character is backed by
+        // the source, in order. An incomplete rewrite falls back to verbatim.
+        if (!row.parts.length || row.parts.some(p=>!p || typeof p.text!=='string' || !p.text.length) ||
+            row.parts.map(p=>p.text).join('')!==unit.text) return [resolve(unit,{})];
+        let offset=unit.offset;
+        return row.parts.map(part=>{
+            const text=unit.text.slice(offset-unit.offset,offset-unit.offset+part.text.length);
+            const result=resolve({...unit,text,offset},{language:row.language,...part});
+            offset+=text.length;
+            return result;
+        });
+    });
+}
+
+function extractionPreset(mode,meeting=false) {
+    return '你给角色扮演剧情配音。输入是素材。只输出 JSON 数组，每项 {id,speaker,language,tone,summary}。沿用每段原编号和明确署名。旁白 speaker 留空。用候选名单消解指代。有明确姓名就用原名；无名时用 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。language 为原文语言。tone 只写本句语气。台词完整保留，不翻译。' +
+        '同一编号内若还有旁白与未加引号的发言混排，增加 parts 数组，每项 {text,speaker,language,tone,summary}，逐字连续覆盖完整原文。署名或已标成 quoted 的台词保持原样。' +
+        (mode === 'summary' ? '仅对确认是纯旁白的段落给出简短忠实摘要。含直接发言或不确定时 summary 留空。' : 'summary 全部留空。')+
+        (meeting?'判断路人声线时，先用本人明确的声线目标，再看本人档案性别。只有台词时，区分说话者、听者和被提及者。职业、嗓音高低和对别人的称呼都不足以指定男女声。':'')+
+        (meeting?'这是已定稿的一轮多角色对话。candidates 是本轮发言者资料，worldbook 是匹配的人物条目。currentThought 是该人物在当前场景已写出的心声，只用来理解这句怎么说。表面态度以实际台词为准，tone 只写可以听出来的语气、停顿或轻重，不复述心声、添加台词或据此建立人设。没有心声时只依据台词和可用资料。用档案和本句情境判断 language、tone；有稳定标识时按 speakerId 区分同名者。每项还需给 cast：主角、同伴或有持续关系的人物用 recurring；仅本场指路、传话等过客用 transient，即使有姓名；身份无法确定时用 uncertain。后两类 speaker 根据明确的声线或性别填 UNKNOWN|男声、UNKNOWN|女声，否则 UNKNOWN。不要仅因没有档案就认定是路人，不要仅凭名字判断性别。':'');
+}
+
+export async function extractPlan(units, candidates, books, settings, runModel) {
+    if (settings.extractor === 'off') return finishPlan(units, [], 'original', candidates);
+    const input = JSON.stringify({ candidates, worldbook: books, paragraphs: units.map((u,id) => ({ id, text:u.text, speaker:u.name,...(u.speakerId && {speakerId:u.speakerId}), quoted:u.dialogue,
+        ...(u.previous && {previous:u.previous}),...(u.people && {people:u.people}) })) });
+    const maintain=settings.meeting && settings.autoGuide==='on';
+    const guideRule=' 对有持续关系且有档案依据的 recurring 发言者，可在其首项附 voiceGuide:{voiceTarget,basis,description,dailyTone}。第一项 voiceTarget 为女声、男声、中性声线或未指定。优先沿用本人明确的 voiceTarget，其次参考明确的性别或声线资料。缺少依据时保留未指定。basis 须逐字引用本人的 profile、roleNotes 或 worldbook 的短句。description 先写已知声线，再把性格、身份与说话习惯转成音区、质感、语速或停顿；低音区与沙哑只修饰已知的声线。dailyTone 描述日常表演。当前心声和本轮情绪只用于逐句 tone，不作长期依据。手工设定、路人、证据不足者省略 voiceGuide。';
+    const storyRule=settings.storyBatch?' 每项独立按 id 返回。previous 是该段的前文，只用来消解指代。people 是匹配这段的人物。请勿把前文或另一段台词写入本段。':'';
+    const raw = await runModel(extractionPreset(settings.mode,settings.meeting)+storyRule+(maintain?guideRule:''), input);
+    const answer = JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,''));
+    if (!Array.isArray(answer)) throw new Error('提取模型没有返回段落数组。');
+    if (settings.requireAll && answer.length!==units.length) throw new Error('提取模型返回的段落数与本轮原文不一致。');
+    return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null);
+}

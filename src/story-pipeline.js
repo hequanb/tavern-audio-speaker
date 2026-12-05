@@ -1,0 +1,313 @@
+// Stable paragraph identities stay on the device. Reading order and DOM elements
+// are reconstructed from the current floor, including after an insertion.
+async function storyParagraphs(source,cfg) {
+    const seen=new Map();
+    const scope=await readingHash([source.identity,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books]);
+    return Promise.all(source.pieces.map(async(piece,anchor)=>{
+        const units=readingUnits([piece]).map(unit=>({...unit,anchor}));
+        const before=source.pieces[anchor-1];
+        const needsContext=!piece.name && (units.some(u=>u.dialogue) || /[他她它]|那人|对方/u.test(piece.text));
+        const previous=before && needsContext ? [before.name,before.text.slice(-160)].filter(Boolean).join('：') : '';
+        const signature=JSON.stringify([piece.name||'',piece.text,previous]);
+        const occurrence=seen.get(signature)||0;
+        seen.set(signature,occurrence+1);
+        const id=await readingHash([source.identity,signature,occurrence]);
+        return {anchor,units,previous,text:piece.text,name:piece.name||'',key:'paragraph-'+await readingHash([scope,id]),
+            recordingKey:'recording-'+await readingHash(['paragraph',cfg.mode,id])};
+    }));
+}
+
+function* storyTextBatches(paragraphs,limit) {
+    let batch=[],size=0;
+    for(const p of paragraphs){
+        const length=Array.from(p.text).length;
+        if(size && size+length>limit){yield batch;batch=[];size=0;}
+        if(length<=limit){
+            batch.push({p,units:p.units,last:true});size+=length;continue;
+        }
+        let units=[];
+        for(const u of p.units){
+            let offset=0;
+            for(const text of splitSpeech(u.text,limit,true)){
+                const chars=Array.from(text).length;
+                if(size && size+chars>limit){yield [{p,units,last:false}];units=[];size=0;}
+                offset=u.text.indexOf(text,offset);
+                units.push({...u,text,offset:u.offset+offset});offset+=text.length;size+=chars;
+            }
+        }
+        batch.push({p,units,last:true});
+    }
+    if(batch.length)yield batch;
+}
+
+async function loadReadingPlan(source,runtime,signal) {
+    const {library,settings,cfg,getContext,secret,rememberPeople}=runtime;
+    const paragraphs=runtime.paragraphs || await storyParagraphs(source,cfg);
+    const units=paragraphs.flatMap(p=>p.units);
+    const records=await Promise.all(paragraphs.map(p=>library.record(p.key)));
+    signal.throwIfAborted();
+    let ctx,offline;
+    try{ctx=getContext();}catch(error){offline=error;}
+    const {candidates,books}=offline || cfg.extractor==='off' ? {candidates:[],books:[]} :
+        await contextForFloor(ctx,source.floor,cfg,units,settings.profiles);
+    const explicitBooks=new Set(cfg.books.split('\n').map(line=>line.trim().split('#')[1]).filter(Boolean));
+    const result=[],missing=[],hits=[],cachedDossiers=[];
+    function publish(p,rows){
+        signal.throwIfAborted();
+        result[p.anchor]=rows.map(row=>({...row,anchor:p.anchor}));
+    }
+    for(const p of paragraphs){
+        const material=[p.name,p.text,p.previous].join(' ');
+        p.people=candidates.filter(c=>[c.name,...(c.aliases||[])].some(n=>n && material.includes(n)));
+        p.books=books.filter(b=>explicitBooks.has(b.name) || p.people.some(c=>b.name.includes(c.name)));
+        p.fingerprint=await readingHash([p.people,p.books]);
+        const cached=records[p.anchor];
+        if(cached?.rows?.length && (offline || cached.fingerprint===p.fingerprint)){
+            publish(p,cached.rows);
+            hits.push(p);
+            cachedDossiers.push(...withCharacterDossiers(result[p.anchor],p.people).filter(row=>row.dossier));
+        }
+        else missing.push(p);
+    }
+    if(cachedDossiers.length)rememberPeople(cachedDossiers);
+    if(hits.length)await runtime.onBatch?.(hits,result);
+    if(missing.length){
+        // An exact 0.5.22 cache hit can seed the per-paragraph records without another request.
+        const legacyKey='plan-'+await readingHash([3,source.identity,units,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books]);
+        const old=await library.record(legacyKey);
+        const migrate=old?.plan && (offline || old.fingerprint===await readingHash([candidates,books]));
+        if(offline && !migrate)throw offline;
+        const start=runtime.startAnchor||0;
+        const ordered=missing.filter(p=>p.anchor>=start).concat(missing.filter(p=>p.anchor<start));
+        const partial=new Map();
+        for(const batch of storyTextBatches(ordered,cfg.storyTextChars ?? readerDefaults.storyTextChars)){
+            signal.throwIfAborted();
+            let rows;
+            if(migrate)rows=old.plan;
+            else {
+                const batchUnits=batch.flatMap(({p,units})=>units.map(u=>({...u,previous:p.previous,people:p.people.map(c=>c.name)})));
+                const people=[...new Set(batch.flatMap(({p})=>p.people))].map(({archive,...actor})=>actor);
+                rows=await extractPlan(batchUnits,people,[...new Set(batch.flatMap(({p})=>p.books))],{...cfg,storyBatch:true,requireAll:true},
+                    (system,input)=>readingModel(ctx,cfg,secret,system,input,signal));
+            }
+            signal.throwIfAborted();
+            await Promise.all(batch.map(async({p,last})=>{
+                if(migrate && !last)return;
+                const saved=(partial.get(p)||[]).concat(rows.filter(row=>row.anchor===p.anchor).map(({previous,people,...row})=>row));
+                if(!last){partial.set(p,saved);return;}
+                partial.delete(p);
+                if(!saved.length)throw new Error('正文提取缺少第 '+(p.anchor+1)+' 段。');
+                await library.saveRecord(p.key,{fingerprint:p.fingerprint,rows:saved});
+                publish(p,saved);
+            }));
+            const finished=batch.filter(entry=>entry.last).map(entry=>entry.p);
+            if(finished.length){
+                if(!offline)rememberPeople(finished.flatMap(p=>withCharacterDossiers(result[p.anchor],p.people)));
+                await runtime.onBatch?.(finished,result);
+            }
+        }
+    }
+    return result.flat();
+}
+
+async function storySpeechChunks(rows,limit,queue,library) {
+    const chunks=rows.flatMap(row=>{
+        let end=0;
+        return splitSpeech(row.text,limit).map(text=>{
+            const at=row.text.indexOf(text,end);end=at+text.length;
+            return {...row,text,offset:row.offset+at};
+        });
+    });
+    function canJoin(a,b){
+        return a && a.offset+a.text.length===b.offset && a.speaker===b.speaker && a.speakerId===b.speakerId && a.tone===b.tone && a.language===b.language &&
+            Array.from(a.text).length+Array.from(b.text).length<=limit;
+    }
+    if(!chunks.some((row,i)=>canJoin(chunks[i-1],row)))return chunks;
+    // Keep existing individual clips playable after an upgrade or a partial edit.
+    const cached=await Promise.all(chunks.map(async row=>{
+        // Keep an unbound voice separate so its error only affects its own clip.
+        try{return Boolean(await library.clip(await queue.identify(row)));}catch{return true;}
+    }));
+    const merged=[];
+    for(const [i,row] of chunks.entries()){
+        const last=merged.at(-1);
+        if(!cached[i] && !cached[i-1] && canJoin(last,row))last.text+=row.text;
+        else merged.push({...row});
+    }
+    return merged;
+}
+
+// One ComfyUI prompt can return several independent files. Each paragraph still
+// owns its exact audio boundaries, including with custom voices and styles.
+function enqueueStoryAudioBatch(entries,runtime){
+    const {cfg,settings,signal,library,pendingClips}=runtime;
+    for(const e of entries){
+        e.promise=new Promise((resolve,reject)=>{e.resolve=resolve;e.reject=reject;});
+        e.promise.catch(()=>{});
+        e.slot.batchAudio[e.index]=e.promise;
+    }
+    async function render(){
+        const lookups=await Promise.allSettled(entries.map(async e=>{
+            const row=e.slot.chunks[e.index],profile=voiceFor(row,settings,cfg);
+            const hash=await e.slot.queue.identify(row,profile);
+            e.slot.hashes[e.index]=hash;
+            return {hash,cached:await library.clip(hash),input:{profile,text:row.text,
+                tone:row.tone||profile.instructions||settings.instructions||'',language:row.language||profile.language||''}};
+        }));
+        signal.throwIfAborted();
+        const owners=[];
+        for(const [i,lookup] of lookups.entries()){
+            const e=entries[i];
+            if(lookup.status==='rejected'){e.reject(lookup.reason);continue;}
+            const {hash,cached,input}=lookup.value;
+            if(cached){diagnosticEvent('cache','hit');e.resolve(cached);continue;}
+            if(pendingClips.has(hash)){e.resolve(pendingClips.get(hash));continue;}
+            pendingClips.set(hash,e.promise);
+            owners.push({hash,input,entry:e});
+        }
+        if(!owners.length)return;
+        try{
+            const key=await runtime.key;
+            signal.throwIfAborted();
+            const results=await callComfyWorkflow(cfg.speechWorkflow,{settings,signal,key,batch:owners.map(o=>o.input)});
+            await Promise.all(owners.map(async({entry,hash},i)=>{
+                try{
+                    signal.throwIfAborted();
+                    const result=results[i];
+                    if(result.status==='rejected')throw result.reason;
+                    await library.saveClip(hash,result.value,cfg);
+                    entry.resolve(result.value);
+                }catch(error){entry.reject(error);}
+            }));
+        }catch(error){for(const o of owners)o.entry.reject(error);}
+        finally{for(const o of owners)pendingClips.delete(o.hash);}
+    }
+    runtime.runAudio(render,signal).catch(error=>entries.forEach(e=>e.reject(error)));
+}
+
+function enqueueStoryAudioBatches(pages,slots,runtime,startAnchor){
+    const limit=runtime.cfg.maxChars;
+    let batch=[],size=0,last=-1;
+    function flush(){
+        if(batch.length)enqueueStoryAudioBatch(batch,runtime);
+        batch=[];size=0;
+    }
+    for(const {anchor} of pages){
+        const slot=slots[anchor],lengths=slot.chunks.map(c=>Array.from(c.text).length);
+        const total=lengths.reduce((a,b)=>a+b,0);
+        if(anchor<=last || (last<startAnchor && anchor>=startAnchor) || size+total>limit)flush();
+        for(const [index,length] of lengths.entries()){
+            if(size+length>limit)flush();
+            batch.push({slot,index});size+=length;
+        }
+        last=anchor;
+    }
+    flush();
+}
+
+async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,onMark,legacyRecording}={}) {
+    const {cfg,library,signal}=runtime;
+    runtime={...runtime,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
+    const paragraphs=await storyParagraphs(source,cfg);
+    signal.throwIfAborted();
+    const slots=paragraphs.map(()=>{
+        let resolve,reject;
+        const ready=new Promise((ok,fail)=>{resolve=ok;reject=fail;});
+        ready.catch(()=>{});
+        return {ready,resolve,reject,state:''};
+    });
+    let listener=onMark,prepareAudio=Promise.resolve();
+    function mark(anchor,state){
+        if(signal.aborted)return;
+        slots[anchor].state=state;listener?.(anchor,state);
+    }
+    function track(p,slot){
+        const {queue,chunks}=slot;
+        mark(p.anchor,'合成中');
+        const jobs=slot.batchAudio || chunks.map((row,i)=>queue.get(i,row));
+        slot.batchAudio=null;
+        const hashes={};
+        function release(i){jobs[i]=null;queue.release(i);}
+        const saved=Promise.all(jobs).then(async()=>{
+            signal.throwIfAborted();
+            chunks.forEach((_,i)=>{hashes[i]=slot.hashes?.[i] ?? queue.hash(i);});
+            await library.saveRecord(p.recordingKey,{chunks,hashes});
+            if(cfg.maxFiles || cfg.maxMiB){
+                const retained=await library.record(p.recordingKey);
+                if(Object.keys(retained?.hashes||{}).length!==chunks.length){mark(p.anchor,'录音待补齐');return;}
+            }else chunks.forEach((_,i)=>release(i));
+            mark(p.anchor,'已存录音');
+        });
+        saved.catch(()=>mark(p.anchor,'合成未完成'));
+        return {chunks,async get(i){
+            const clip=jobs[i] ? await jobs[i] : (hashes[i] && await library.clip(hashes[i])) || await queue.get(i,chunks[i]);
+            if(i===chunks.length-1)await saved;
+            return clip;
+        },release(i){
+            // The index needs every hash, including chunks that have already played.
+            saved.then(()=>release(i),()=>release(i));
+        }};
+    }
+    let oldRecording;
+    async function stored(p){
+        let record=await library.record(p.recordingKey);
+        if(!record && legacyRecording){
+            oldRecording??=legacyRecording();
+            const legacy=await oldRecording;
+            if(legacy?.chunks){
+                const chunks=[],hashes={};
+                legacy.chunks.forEach((row,i)=>{if(row.anchor===p.anchor){hashes[chunks.length]=legacy.hashes[i];chunks.push(row);}});
+                if(chunks.length)record={chunks,hashes};
+            }
+        }
+        if(!record?.chunks?.length)throw new Error('第 '+(p.anchor+1)+' 段没有已保存录音，可点「朗读本楼」补生成。');
+        mark(p.anchor,record.chunks.every((_,i)=>record.hashes[i])?'已存录音':'录音待补齐');
+        return {chunks:record.chunks.map(row=>({...row,anchor:p.anchor})),async get(i){
+            const clip=record.hashes[i] && await library.clip(record.hashes[i]);
+            if(!clip)throw new Error('这段录音已被清理，可点「朗读本楼」补生成。');
+            return clip;
+        },release(){}};
+    }
+    function group(anchor){
+        const slot=slots[anchor];
+        if(!archived)return slot.ready;
+        slot.recording??=stored(paragraphs[anchor]);
+        return slot.recording;
+    }
+    async function stageAudio(pages,result){
+        signal.throwIfAborted();
+        const comfy=runtime.settings.transport==='comfy';
+        const prepared=await Promise.allSettled(pages.map(async p=>{
+            const slot=slots[p.anchor];
+            slot.queue=audioQueue(runtime);
+            slot.chunks=await storySpeechChunks(result[p.anchor],cfg.maxChars,slot.queue,library);
+            if(!slot.chunks.length)throw new Error('第 '+(p.anchor+1)+' 段没有可朗读文本。');
+            if(comfy){slot.batchAudio=[];slot.hashes=[];}
+        }));
+        signal.throwIfAborted();
+        const ready=pages.filter(({anchor},i)=>{
+            const page=prepared[i];
+            if(page.status==='fulfilled')return true;
+            slots[anchor].reject(page.reason);
+            mark(anchor,'合成未完成');
+            return false;
+        });
+        if(comfy)enqueueStoryAudioBatches(ready,slots,runtime,startAnchor);
+        for(const p of ready){
+            const slot=slots[p.anchor];
+            slot.resolve(track(p,slot));
+        }
+    }
+    const complete=archived?Promise.resolve():loadReadingPlan(source,{...runtime,paragraphs,startAnchor,onBatch(pages,result){
+        for(const {anchor} of pages)mark(anchor,'已提取');
+        const ordered=pages.filter(p=>p.anchor>=startAnchor).concat(pages.filter(p=>p.anchor<startAnchor));
+        // Stage batches in order. Neither extraction nor playback drives the TTS queue.
+        prepareAudio=prepareAudio.then(()=>stageAudio(ordered,result)).catch(error=>{
+            for(const {anchor} of pages){slots[anchor].reject(error);mark(anchor,'合成未完成');}
+        });
+    }},signal).then(()=>prepareAudio);
+    complete.catch(error=>{slots.forEach((slot,i)=>{
+        if(!slot.state){mark(i,'提取未完成');slot.reject(error);}
+    });});
+    return {group,complete,observe(fn){listener=fn;slots.forEach((slot,i)=>{if(slot.state)fn(i,slot.state);});}};
+}
