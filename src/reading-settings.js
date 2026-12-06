@@ -1,15 +1,17 @@
 const readerDefaults = {
-    mode:'original', autoStory:'on', nextFloor:'on', storyPauseMs:500, liveMeeting:'on', speakerPauseMs:500, extractor:'host', llmUrl:'http://127.0.0.1:7860/v1/chat/completions', llmModel:'',
-    storyTextChars:1600, maxChars:420, concurrency:2, narrator:'', male:'', female:'', maxFiles:0, maxMiB:0,
-    actorPath:'', books:'', template:'', designTemplate:'', autoGuide:'off', line:50, allowDefault:false
+    mode:'original', autoStory:'on', nextFloor:'on', storyPauseMs:500, liveMeeting:'on', speakerPauseMs:500, extractor:'http', llmUrl:'', llmModel:'',
+    storyTextChars:6000, maxChars:420, concurrency:2, narrator:'', male:'', female:'', maxFiles:0, maxMiB:100,
+    actorPath:'', books:'', template:'', designTemplate:'', autoGuide:'off', line:50, allowDefault:true
 };
 
 function readerConfig(context) {
     const settings = readSettings(context);
     const config = settings.reader || {};
     const card = context.characters?.[context.characterId]?.avatar || context.name2 || '';
-    return { ...readerDefaults, ...config.general, ...config.cards?.[card],
+    const reading = { ...readerDefaults, ...config.general, ...config.cards?.[card],
         ...config.services?.[voiceService(settings)] };
+    reading.extractor=reading.extractor==='off' ? 'off' : 'http';
+    return reading;
 }
 
 function readerPanel(panel, getContext, library, stop, say, meetingRule, openReader, refreshVoiceEditor, licenseComment) {
@@ -43,12 +45,12 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     readerNote(group,'档案来自当前人物表、场景人物牌和已绑定的角色音色；同名人物优先按稳定标识匹配。插件也会查指定参考书，未指定时查本卡和本聊天绑定的世界书，仅读取与发言者同名或明确以其命名的档案条目。缺少资料时按本轮原话判断，声线不明的路人使用通用默认声。');
     meetingGuides(group,meetingRule,licenseComment);
     group=readerGroup(details,'文本模型与内置提取预设');
-    field('extractor','人物与语气提取','',[['host','使用酒馆当前的文本模型'],['http','给配音单独选一个文本模型'],['off','关闭提取，只按已有署名']]);
+    field('extractor','人物与语气提取','',[['http','使用插件的文本模型（默认）'],['off','关闭提取，正文按原文朗读']]);
     const extractionHelp=readerNote(group,'');
     field('autoGuide','商议中维护角色配音设定','',[['off','仅判断当句语气'],['on','同一次提取中维护常驻角色的声音提示词']]);
     readerNote(group,'仅在整轮提取时生效。自动设定须引用该角色档案或世界书依据。路人、当场心声和已手动保存的设定不参与自动更新。参考录音由你试听后选定。');
-    readerNote(group,'商议的「按署名直接配音」会跳过提取。选择「整轮交给插件提取」才使用这里的模型。正文的旁白摘要也需要开启提取。');
-    field('llmUrl','提取 API 地址');
+    readerNote(group,'正文分析、桥接提交的商议和旁白摘要都使用此处配置的模型。游戏作者若接入直接配音接口，可提交已经整理好的发言供插件合成。');
+    field('llmUrl','提取 API 地址').placeholder='例如 http://127.0.0.1:7860/v1';
     field('llmKey','提取 API 密钥','password');
     const vault=deviceProxyKeys(doc.defaultView);
     const keyStatus=doc.createElement('p');keyStatus.setAttribute('role','status');group.append(keyStatus);
@@ -107,9 +109,8 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
         const hidden=fields.extractor.value!=='http';
         for(const node of [fields.llmUrl.parentElement,fields.llmKey.parentElement,keyStatus,forgetKey,getModels,modelStatus,modelInput.parentElement])node.hidden=hidden;
         extractionHelp.textContent={
-            host:'沿用酒馆已经连好的模型。插件单独发一次配音分析，不用再填密钥；分析结果仅供朗读。',
-            http:'填写文本服务地址和提取密钥，点「获取模型」并选好模型，最后点「保存朗读设置」。密钥会按地址加密保存在此浏览器，重开后自动使用。',
-            off:'省去配音分析的模型请求。保留台词与明确署名，缺少线索时用旁白或未知声。商议请选「按署名直接配音」，正文请选择「原文朗读」。'
+            http:'填写插件自己的文本 API 地址、模型，以及该服务需要的密钥。点「获取模型」选择，或手填模型名，再点「保存朗读设置」。这套连接只做配音分析，出声使用单独配置的语音服务。',
+            off:'正文保留原文和已有署名。桥接商议、旁白摘要和模型设计角色声音需要开启并配置提取模型。'
         }[fields.extractor.value];
         void refreshKeyStatus();
     }
@@ -184,7 +185,7 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     field('autoStory','新正文生成完毕后自动朗读','',[['on','开启'],['off','关闭']]);
     readerNote(group,'新楼从第一段开始播放。已有楼层可随时手动播放。浏览器要求先交互时，点「播放」即可开始。');
     field('storyTextChars','每次文本提取最多正文字数','number');
-    readerNote(group,'仅统计待提取的正文。短段一起提取，超过上限的长段分次提取。人物资料、提示词和前文另计。');
+    readerNote(group,'文本 LLM 一批分析多少正文，默认 6000 字。尽量按整段凑到上限，单段超长才拆。人物资料、提示词和前文另计。每批结果会马上交给语音合成，后续批次继续提取。');
     field('storyPauseMs','正文换段或换人停顿','',pauseOptions);
     readerNote(group,'换到下一段，或同段里旁白与人物交替、人物换人时，默认留半秒。同一段里同一人因字数拆开的录音连续播放。跟读时等阅读线和音频就绪的时间计入间隔。');
     field('nextFloor','提前准备下一楼正文','',[['on','开启'],['off','关闭']]);
@@ -196,10 +197,10 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     button('打开剧情朗读',openReader);
     readerNote(group,'打开当前存档的正文楼层列表，可选楼层朗读、跟读或播放已有录音。');
     group=readerGroup(details,'声音缺失与合成分段');
-    field('allowDefault','实名角色未绑定时','',[['false','暂停并提示绑定'],['true','使用通用默认音色']]);
-    readerNote(group,'想给每位同伴单独配音就选暂停，到「角色音色」绑定。想先听完整轮就选通用默认音色。标成路人男声、女声的发言直接使用内置设定。');
+    field('allowDefault','实名角色未绑定时','',[['true','使用通用默认音色'],['false','暂停并提示绑定']]);
+    readerNote(group,'新出现或自动添加的角色默认用通用音色。想给角色单独配音，在「角色音色」绑定并保存。想逐一检查角色绑定时，可以选暂停提示。路人男声、女声使用对应预设。');
     field('maxChars','每个 TTS 请求最多字符','number'); field('concurrency','语音合成并发请求','',[['1','1'],['2','2']]);
-    readerNote(group,'正文使用 ComfyUI 时按顺序把完整段落装进同一个任务，总字数可以等于上限。下一段放不下就另开一批，单段超长才切开。各段分别返回录音。普通单音频 API 在同段内合并相同角色、语言与语气的连续台词。并发数控制同时提交的任务数。');
+    readerNote(group,'TTS 一次合成多少文字，默认 420 字。ComfyUI 会把放得下的完整段落装进同一个任务，到上限再另开一批，各段分别返回录音。单音频 API 只合并同段连续且角色、语言、语气相同的台词。并发数控制同时提交的任务数。');
     group=readerGroup(details,'自定义语音 API（高级）');
     readerNote(group,'支持标准语音 API 请求的服务可留空。其他语音服务可按接口说明编写 JSON 模板。示例会填入编辑框，保存后才生效。');
     field('template','自定义 HTTP 合成模板（留空使用标准语音 API 请求）','area');
@@ -227,7 +228,7 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     button('使用浏览器站点音频库',async()=>{stop();await library.useBrowser();updateLocation();});
     readerNote(group,'切回这个浏览器、这个游戏站点的录音库。两种位置各自保留录音，切换后从所选位置读写，不会搬动旧文件。清除站点数据会清掉浏览器内的录音。切换会停止当前朗读。');
     field('maxFiles','最多保留音频数','number');field('maxMiB','游戏录音容量上限（MiB）','number');
-    readerNote(group,'两项都填 0 可长期保留。设置上限后，写入新片段时会优先清理旧片段，直到数量和容量都符合限制。角色音色与参考录音单独保存。');
+    readerNote(group,'默认存到此浏览器的站点音频库，保留最近 100 MiB 游戏录音。写入新录音时按容量和数量清理最旧的录音，填 0 可取消对应上限。角色设定和参考录音单独保存。');
 
     const cfg = () => readerConfig(getContext());
     group=peopleGroup;
@@ -257,9 +258,10 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
         const general=collect(['mode','autoStory','nextFloor','liveMeeting','extractor','llmUrl','llmModel','autoGuide']);
         general.speakerPauseMs=Number(fields.speakerPauseMs.value);
         general.storyPauseMs=Number(fields.storyPauseMs.value);
-        if(general.extractor==='http'){extractionEndpoints(general.llmUrl);if(!general.llmModel) throw new Error('请选择或填写提取模型。');}
+        if(general.extractor==='http' && (general.llmUrl || general.llmModel || fields.llmKey.value.trim()))extractionEndpoints(general.llmUrl);
         if(general.extractor==='off' && general.mode==='summary') throw new Error('摘要模式需要提取模型。');
         const oldService=reader.services?.[voiceService(settings)] || {};
+        const oldAllowDefault=cfg().allowDefault;
         const service=collect(['template','designTemplate']);
         if(service.designTemplate){
             try{JSON.parse(service.designTemplate);}catch{throw new Error('声音设计请求模板的 JSON 格式有误。');}
@@ -289,7 +291,8 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
             writeSettings(ctx,{reader:{...current,general,services:{...current.services,[voiceService(settings)]:{...current.services?.[voiceService(settings)],...service}},cards:{...current.cards,[card]:cardFields}}});
             if(token && address()===general.llmUrl && fields.llmKey.value.trim()===token)fields.llmKey.value='';
             void refreshKeyStatus();
-            if((oldService.template||'')!==service.template || (oldService.designTemplate||'')!==service.designTemplate) refreshVoiceEditor?.();
+            if((oldService.template||'')!==service.template || (oldService.designTemplate||'')!==service.designTemplate ||
+                oldAllowDefault!==service.allowDefault) refreshVoiceEditor?.();
             savedStatus.textContent=token?'已保存朗读设置和此地址的提取密钥。':'已保存朗读设置。';say(savedStatus.textContent);
         } finally {save.disabled=forgetKey.disabled=false;}
     });

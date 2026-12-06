@@ -132,13 +132,12 @@ async function requestExtractionModels(address,secret,signal,send) {
     return [...new Set(names)];
 }
 
-function readingModel(context,cfg,secret,system,input,signal) {
-    return traceDiagnostic(cfg.extractor==='host'?'llm.host':'llm.http',()=>requestReadingModel(context,cfg,secret,system,input,signal));
+function readingModel(cfg,secret,system,input,signal) {
+    return traceDiagnostic('llm.http',()=>requestReadingModel(cfg,secret,system,input,signal));
 }
-async function requestReadingModel(context, cfg, secret, system, input, signal) {
-    if (cfg.extractor === 'host') {
-        if (!context.generateRaw) throw new Error('宿主没有开放提取接口，请配置独立 LLM 连接。');
-        return context.generateRaw({systemPrompt:system,prompt:input});
+async function requestReadingModel(cfg, secret, system, input, signal) {
+    if (!cfg.llmUrl?.trim() || !cfg.llmModel?.trim()) {
+        throw new Error('请在「文本模型与内置提取预设」填写插件的提取 API 地址和模型，再保存朗读设置。');
     }
     const chat=extractionEndpoints(cfg.llmUrl).chat;
     const auth=extractionAuth(typeof secret==='function' ? await secret(cfg.llmUrl) : secret);

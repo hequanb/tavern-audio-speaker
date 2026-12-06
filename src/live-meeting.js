@@ -19,7 +19,7 @@ export function meetingSpeechRow(row, processing = 'provided') {
         language:field(row.language, tag?.[1], 32), tone:field(row.tone, tag?.[2], 100)};
 }
 
-export function liveMeetingPlayer({currentChat, prepare, prefetch, speak, restore, onOpen, onError, onStatus, modes = () => ['provided']}) {
+export function liveMeetingPlayer({currentChat, prepare, prefetch, speak, restore, onOpen, onError, onStatus, modes = () => ['provided','extract']}) {
     let session;
     const validId = id => typeof id === 'string' && id.length > 0 && id.length <= 200;
     function close() {
@@ -74,7 +74,7 @@ export function liveMeetingPlayer({currentChat, prepare, prefetch, speak, restor
         if (!validId(event.roundId)) return;
         if (event.phase === 'round') {
             if (s.rounds.has(event.roundId)) return;
-            const processing = event.processing === undefined ? 'provided' : event.processing;
+            const processing = event.processing === undefined ? 'extract' : event.processing;
             if (!modes().includes(processing)) {
                 onError(new Error('当前插件未启用所选处理方式。'),s.id,event.roundId);
                 return;

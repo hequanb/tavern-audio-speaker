@@ -50,7 +50,7 @@ export function openMeetingTTS(host, {onStatus=()=>{},readProfiles}={}) {
         if(phase==='round' && ((fields.processing && !supported.includes(fields.processing)) || (fields.resume && !canResume))){
             failed.add(fields.roundId);
             onStatus('round-error',fields.processing==='extract' && !supported.includes('extract')
-                ? '请在语音插件开启「人物与语气提取」，或在商议窗口改选直接配音。' : '接收端未声明支持所选处理方式或续读。',{roundId:fields.roundId});
+                ? '请在语音插件开启「人物与语气提取」，并配置插件的文本模型。' : '接收端未声明支持所选处理方式或续读。',{roundId:fields.roundId});
             return;
         }
         if(failed.has(fields.roundId))return;
@@ -137,8 +137,8 @@ export function openMeetingTTS(host, {onStatus=()=>{},readProfiles}={}) {
     },800);
     probeReceiver();
     return {
-        submitRound(roundId,rows,{autoplay=true,processing,archiveId,resume=false,profiles,wholeRound=false}={}){
-            if(processing!==undefined && !['provided','extract'].includes(processing))throw new TypeError('不支持的商议处理方式。');
+        submitRound(roundId,rows,{autoplay=true,processing='extract',archiveId,resume=false,profiles,wholeRound=false}={}){
+            if(!['provided','extract'].includes(processing))throw new TypeError('不支持的商议处理方式。');
             if(typeof roundId!=='string' || !roundId || roundId.length>200 || !Array.isArray(rows) || !rows.length ||
                 rows.some(r=>typeof r?.text!=='string' || !r.text.trim() || (processing!=='extract' && (typeof r.speaker!=='string'||!r.speaker.trim())))){
                 throw new TypeError('需要有效的轮次编号和非空发言，直接配音还需提供署名。');
@@ -151,7 +151,7 @@ export function openMeetingTTS(host, {onStatus=()=>{},readProfiles}={}) {
             }));
             if(archiveId!==undefined && (typeof archiveId!=='string' || !archiveId || archiveId.length>200))throw new TypeError('存档轮次编号无效。');
             if(resume)resumes.set(roundId,{length:speech.length,autoplay,wholeRound});
-            publish('round',{roundId,rows:speech,...(wholeRound && {wholeRound:true}),...(processing && {processing}),...(archiveId && {archiveId}),...(resume && {resume:true}),
+            publish('round',{roundId,rows:speech,processing,...(wholeRound && {wholeRound:true}),...(archiveId && {archiveId}),...(resume && {resume:true}),
                 ...(processing==='extract' && profiles && {profiles:meetingProfiles(speech,profiles)})});
             if(autoplay && !resume){if(wholeRound)publish('read',{roundId,anchor:0});else speech.forEach((_,anchor)=>publish('read',{roundId,anchor}));}
         },

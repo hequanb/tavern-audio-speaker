@@ -13,6 +13,26 @@ function acceptsVoiceReference(settings, cfg) {
     return cfg.template ? cfg.template.includes('{{voice.referenceAudio}}') : isLocalVoxCPM(settings);
 }
 
+const builtInDefaultVoice = '内置旁白';
+
+function defaultReadingVoice(settings, cfg) {
+    if(settings.transport==='comfy' && settings.voice===builtInDefaultVoice &&
+        builtInNarrator?.reference && acceptsVoiceReference(settings,cfg))return builtInNarrator.reference;
+    return {voice:settings.voice};
+}
+
+function dedicatedVoice(profile, settings, cfg) {
+    const binding=bindVoice(profile,settings);
+    return binding && (binding.voice || acceptsVoiceReference(settings,cfg)) ? binding : null;
+}
+
+function roleVoiceStatus(profile, settings, cfg) {
+    if(dedicatedVoice(profile,settings,cfg))return '已保存当前服务的专属音色。';
+    return cfg.allowDefault===false
+        ? '当前角色尚无专属音色。按你的设置，朗读会暂停并提示绑定。'
+        : '当前角色尚无专属音色，朗读时会用通用默认音色。';
+}
+
 function voiceFor(segment, settings, cfg) {
     const actor = segment.speaker;
     const preset = speakerPreset(actor);
@@ -22,14 +42,13 @@ function voiceFor(segment, settings, cfg) {
             throw new Error('请给「'+preset.name+'」绑定当前服务的音色，或选择支持参考录音的模板。');
         return profile;
     }
-    if (actor.startsWith('UNKNOWN')) return {voice:settings.voice};
+    if (actor.startsWith('UNKNOWN')) return defaultReadingVoice(settings,cfg);
     const named=findProfile(settings.profiles,actor);
     const profile = segment.speakerId ? settings.profiles.find(p=>p.actorId===segment.speakerId) ||
         (named?.actorId ? null : named) : named;
-    let binding = bindVoice(profile,settings);
-    if (binding && !binding.voice && !acceptsVoiceReference(settings, cfg)) binding=null;
-    if (!binding && !cfg.allowDefault) throw new Error('请给「'+actor+'」'+(segment.speakerId?'（人物标识 '+segment.speakerId+'）':'')+'绑定当前服务的音色，或启用默认声回退。');
-    return binding || { voice:settings.voice, language:profile?.language, instructions:profile?.instructions, voiceGuide:profile?.voiceGuide };
+    const binding = dedicatedVoice(profile,settings,cfg);
+    if (!binding && cfg.allowDefault===false) throw new Error('请给「'+actor+'」'+(segment.speakerId?'（人物标识 '+segment.speakerId+'）':'')+'绑定当前服务的音色，或启用默认声回退。');
+    return binding || {...defaultReadingVoice(settings,cfg),language:profile?.language,instructions:profile?.instructions,voiceGuide:profile?.voiceGuide};
 }
 
 function attachReferencePlayback(doc, before, {key,stopAudio}={}) {
@@ -114,7 +133,7 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
     const actorId=field('宿主人物标识（可选）','text'), gender=field('角色性别','text');
     const targetRow=panel.ownerDocument.createElement('label');targetRow.textContent='设计目标声线';
     const voiceTarget=panel.ownerDocument.createElement('select');voiceTarget.className='text_pole';
-    for(const [value,label] of [['','自动（按角色性别或内置声音）'],['女声','女声'],['男声','男声'],['中性声线','中性声线']]){
+    for(const [value,label] of [['','自动（有设定时沿用，否则由 LLM 建议）'],['女声','女声'],['男声','男声'],['中性声线','中性声线']]){
         const option=panel.ownerDocument.createElement('option');option.value=value;option.textContent=label;voiceTarget.append(option);
     }
     targetRow.append(voiceTarget);button.before(targetRow);
@@ -213,10 +232,13 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
         if(existing.designDescription) binding.designDescription=existing.designDescription;
         const file=reference.files?.[0];
         if(!voice && !file && !binding.referenceAudio){
-            if(!useDefault || !config().allowDefault)throw new Error('请填写音色，或选择参考录音。');
-            binding.voice=current.voice;
+            if(!useDefault || config().allowDefault===false)throw new Error('请填写音色，或选择参考录音。');
+            return defaultReadingVoice(current,config());
         }
-        if(!binding.voice && !acceptsVoiceReference(current,config())) throw new Error('仅使用参考录音时，请选择本机 VoxCPM2 或包含参考录音变量的合成模板。');
+        if(!binding.voice && !acceptsVoiceReference(current,config())){
+            if(useDefault && !file && config().allowDefault!==false)return defaultReadingVoice(current,config());
+            throw new Error('仅使用参考录音时，请选择本机 VoxCPM2 或包含参考录音变量的合成模板。');
+        }
         if(file){
             if(isLocalVoxCPM(current) && !config().template && file.size>9*1024*1024) throw new Error('本机 VoxCPM2 请选择 9 MB 以内、最长 30 秒的参考录音。');
             const reader=new FileReader();
@@ -489,7 +511,7 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
     if(!plan){
         plan=await extractPlan(units,promptActors,books,{...cfg,mode:'original',requireAll:true,meeting:true},(system,input)=>{
             runtime.onExtract?.(candidates.filter(c=>c.profile || c.bound || books.some(b=>b.speaker===c.name && b.speakerId===c.speakerId)).length,candidates.length);
-            return readingModel(ctx,cfg,runtime.secret,system,input,signal);
+            return readingModel(cfg,runtime.secret,system,input,signal);
         });
         signal.throwIfAborted();
         if(cacheKey)await runtime.library.saveRecord(cacheKey,plan);

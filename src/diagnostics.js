@@ -126,7 +126,7 @@ export async function diagnosticArchive(journal,version,settings,cfg={},audioSto
     const {events,storage}=await journal.snapshot();
     const report={schema:1,pluginVersion:typeof version==='string' && /^\d+\.\d+\.\d+$/.test(version)?version:null,exportedAt:new Date().toISOString(),storage,
         transport:settings.transport==='comfy'?'comfy':'speech',
-        extractor:['host','http','off'].includes(cfg.extractor)?cfg.extractor:null,
+        extractor:['http','off'].includes(cfg.extractor)?cfg.extractor:null,
         liveMeeting:cfg.liveMeeting==='on',audioStorage:['directory','site','site-fallback'].includes(audioStorage)?audioStorage:null,
         workflows:Object.fromEntries(['speechWorkflow','designWorkflow','roundWorkflow'].map(k=>[k,Boolean(cfg[k]?.graph && cfg[k]?.output)])),
         customSpeechTemplate:Boolean(cfg.template),events:events.length,errors:events.filter(e=>e.state==='error').length};

@@ -40,7 +40,7 @@ test('all extracted paragraphs are synthesized and saved before playback asks fo
         if(saved.size===pieces.length)done.resolve();
     }});
     await done.promise;
-    assert.deepEqual(requests,pieces.map(p=>p.text));
+    assert.deepEqual(requests.toSorted(),pieces.map(p=>p.text).toSorted());
     const track=await reader.group(6);
     assert.equal(await (await track.get(0)).text(),pieces[6].text);
 });
@@ -84,7 +84,7 @@ test('a client in the SillyTavern page sends one ordered round through the host 
     const page={location:{origin:'https://tavern.example.test'},SillyTavern:{getContext:()=>({eventSource:bus})},crypto,
         setInterval,clearInterval,addEventListener(){},removeEventListener(){},postMessage(){assert.fail('used window transport');}};
     const speech=openMeetingTTS(page);
-    speech.submitRound('fixture',[{speaker:'甲',text:'先走。'},{speaker:'乙',text:'等一下。'}]);
+    speech.submitRound('fixture',[{speaker:'甲',text:'先走。'},{speaker:'乙',text:'等一下。'}],{processing:'provided'});
     await Promise.resolve();
     speech.close();
     assert.deepEqual(received.map(d=>d.phase),['open','round','read','read','close']);

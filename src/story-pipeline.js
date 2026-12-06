@@ -88,7 +88,7 @@ async function loadReadingPlan(source,runtime,signal) {
                 const batchUnits=batch.flatMap(({p,units})=>units.map(u=>({...u,previous:p.previous,people:p.people.map(c=>c.name)})));
                 const people=[...new Set(batch.flatMap(({p})=>p.people))].map(({archive,...actor})=>actor);
                 rows=await extractPlan(batchUnits,people,[...new Set(batch.flatMap(({p})=>p.books))],{...cfg,storyBatch:true,requireAll:true},
-                    (system,input)=>readingModel(ctx,cfg,secret,system,input,signal));
+                    (system,input)=>readingModel(cfg,secret,system,input,signal));
             }
             signal.throwIfAborted();
             await Promise.all(batch.map(async({p,last})=>{

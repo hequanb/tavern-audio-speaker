@@ -14,11 +14,11 @@ function voiceDesignTemplate(settings, cfg) {
 }
 
 const voiceDraftPreset=[
-    '为一名角色设计长期配音。资料顺序是用户指定的目标声线、用户的角色设定与配音依据、本人档案、匹配到的世界书、已有声线草稿。下列材料仅供参考。',
-    '第一项给出 voiceTarget，只能是「女声」「男声」「中性声线」「未指定」。输入 targetVoice 为前三种之一时必须沿用。未指定时，只用本人资料中明确写出的性别或声音要求，voiceEvidence 逐字引用支持它的短语。只知道名字、外貌、性格、职业或音高时保留「未指定」。',
-    'description 首先写已确定的声线，再写年龄感（有依据时）、音区、共鸣或音质和咬字。中低音女声依然保持女声音色。若为中性声线，写可听见的质感。使用正向描述，避免列举相反声线。',
+    '为一名角色设计长期配音。优先遵从用户指定的目标声线，其次参考角色设定与配音依据、本人档案、匹配到的世界书和已有声线草稿。下列材料仅供参考。',
+    '第一项给出 voiceTarget，只能填「女声」「男声」或「中性声线」。输入 targetVoice 已指定时原样沿用。输入为「未指定」时，根据配音要求、档案或已有描述推导一个适合演绎的声线；缺乏明确方向时可以设计成中性声线。建议的声音只用于表演。',
+    'description 首先写与 voiceTarget 一致的声线，再写年龄感（有依据时）、音区、共鸣或音质和咬字。中低音女声依然保持女声音色。若为中性声线，写可听见的质感。提交前核对 voiceTarget 和 description 使用同一声线；dailyTone 只写演绎方式。',
     'dailyTone 把本人性格、经历、和听者的关系或说话习惯落实为语速、停顿和句尾处理。比如对生人谨慎、对熟人健谈，可写「开口前稍停半拍，熟悉时接话更快」。避免按性别套性格。长期设定中不写当场心声或情绪。',
-    '只输出 JSON 对象，字段顺序为 {"voiceTarget":"…","voiceEvidence":"…","description":"…","dailyTone":"…"}。声线未指定时 voiceEvidence 留空。'
+    '只输出 JSON 对象，字段顺序为 {"voiceTarget":"…","description":"…","dailyTone":"…"}。'
 ].join('\n');
 
 const voiceTargetCues={
@@ -29,23 +29,19 @@ const voiceTargetCues={
 
 function parseVoiceDraft(raw,inputs){
     const g=JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,''));
-    const target=g?.voiceTarget, evidence=typeof g?.voiceEvidence==='string'?g.voiceEvidence.trim():'';
-    if(!['女声','男声','中性声线','未指定'].includes(target))throw new Error('文本模型缺少有效的目标声线，请重新起草。');
-    if(inputs.targetVoice!=='未指定' && target!==inputs.targetVoice)
-        throw new Error('目标设为「'+inputs.targetVoice+'」，模型却返回「'+target+'」。保留原设定，请重新起草。');
-    if(inputs.targetVoice==='未指定' && target!=='未指定'){
-        const materials=[inputs.roleNotes,inputs.basis,inputs.description,...Object.values(inputs.profile),...inputs.books.map(b=>b.text)];
-        if(!evidence || !voiceTargetCues[target].test(evidence) || !materials.some(v=>typeof v==='string' && v.includes(evidence)))
-            throw new Error('模型选择了「'+target+'」，但没有引用明确的声线依据。可指定「设计目标声线」后重新起草。');
-    }
-    if(typeof g.description!=='string' || !g.description.trim() || typeof g.dailyTone!=='string' || !g.dailyTone.trim())
+    if(typeof g?.description!=='string' || !g.description.trim() || typeof g.dailyTone!=='string' || !g.dailyTone.trim())
         throw new Error('模型没有给出声音描述和日常语气，请重新起草。');
     const description=g.description.trim();
-    if(conflictsWithVoiceTarget(target,description))
-        throw new Error('声音描述与「'+target+'」冲突。保留原设定，请重新起草。');
-    const prefix=target!=='未指定' && !voiceTargetCues[target].test(description) ? target+'。' : '';
+    const fixed=Object.hasOwn(voiceTargetCues,inputs.targetVoice) ? inputs.targetVoice : '';
+    const suggested=Object.hasOwn(voiceTargetCues,g.voiceTarget) ? g.voiceTarget : '';
+    const cues=Object.entries(voiceTargetCues).filter(([,cue])=>cue.test(description));
+    const described=cues.length===1 ? cues[0][0] : '';
+    const target=fixed || suggested || described;
+    const voiceConflict=Boolean(target && ((suggested && suggested!==target) ||
+        (described && described!==target) || conflictsWithVoiceTarget(target,description)));
+    const prefix=target && !voiceConflict && !voiceTargetCues[target].test(description) ? target+'。' : '';
     return {voiceTarget:target,description:(prefix+description).slice(0,500),
-        dailyTone:g.dailyTone.trim().slice(0,240)};
+        dailyTone:g.dailyTone.trim().slice(0,240),voiceConflict};
 }
 
 function voiceDesignDirection(character,description,dailyTone,presetId) {
@@ -65,13 +61,14 @@ function voiceDesignDirection(character,description,dailyTone,presetId) {
 }
 
 function attachVoiceDesign(panel, {settings, config, getContext, key, saveEditedProfile, stopAudio, draftGuide, character}) {
+    const missingTarget='请先在「设计目标声线」选择女声、男声或中性声线。';
     const field = name => panel.querySelector('[data-field="'+name+'"]');
     const editor = field('edit'), name = field('name'), text = field('sampleText'), daily=field('instructions');
     const doc = panel.ownerDocument;
     const section = doc.createElement('fieldset');
     section.innerHTML = '<legend>设计角色声音</legend><p data-design="help"></p>'
         + '<label>长期配音依据<textarea data-design="basis" rows="2" maxlength="1200" class="text_pole" placeholder="例如：常年行医，习惯低声解释。可写自己的要求或人物档案摘录。"></textarea></label>'
-        + '<p class="aistudio-reading-hint">供文本 LLM 起草声线与日常语气，随角色设定保存。</p>'
+        + '<p class="aistudio-reading-hint">供文本 LLM 起草声线与日常语气，随角色设定保存。选「自动」时，插件会沿用明确的角色性别或内置声线；资料里没有明确声线时，交给 LLM 建议。生成样音前可以修改建议声线。</p>'
         + '<details><summary>查看文本 LLM 的资料和默认预设</summary><button data-design="inspect" type="button" class="menu_button">预览本角色的 LLM 资料</button><pre data-design="material" style="white-space:pre-wrap"></pre><pre data-design="preset" style="white-space:pre-wrap"></pre></details>'
         + '<button type="button" class="menu_button" data-design="draft">请文本 LLM 起草声线与日常语气</button>'
         + '<label>声音描述<textarea data-design="description" rows="2" class="text_pole" placeholder="例如：年轻女药师，声音清亮偏低，咬字轻柔从容"></textarea></label>'
@@ -126,14 +123,17 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         try{
             const profile=await character.readCharacter(),target=identity();
             task.signal.throwIfAborted();
-            const g=await draftGuide({name:name.value.trim(),speakerId:profile.actorId,character:profile,targetVoice:designVoiceTarget(profile,presetId),
+            const targetVoice=designVoiceTarget(profile,presetId);
+            const g=await draftGuide({name:name.value.trim(),speakerId:profile.actorId,character:profile,targetVoice,
                 basis:ui.basis.value.trim(),description:ui.description.value.trim(),dailyTone:daily.value.trim(),signal:task.signal,previewOnly,
                 onInputs:inputs=>{if(writing===task)ui.material.textContent=JSON.stringify(inputs,null,2);}});
             if(writing!==task || !panel.isConnected || target!==identity())return;
             if(previewOnly){ui.status.textContent='已显示本次起草会发送的角色资料。';return;}
-            if(!designVoiceTarget(profile,presetId) && g.voiceTarget!=='未指定')character.setVoiceTarget(g.voiceTarget);
+            if(!targetVoice && g.voiceTarget)character.setVoiceTarget(g.voiceTarget);
             ui.description.value=g.description;daily.value=g.dailyTone;ui.basis.value=g.basis;refreshDirection();
-            ui.status.textContent='目标声线：'+g.voiceTarget+'。已填入声音描述和日常语气，可修改后保存。';
+            const label=g.voiceTarget ? (targetVoice?'目标声线：':'建议声线：')+g.voiceTarget+'。' : '';
+            ui.status.textContent=label+'已填入声音描述和日常语气。'+
+                (g.voiceConflict?'草稿里的声线有出入，请试听前核对。':'可修改后保存。');
         }catch(e){if(writing===task)ui.status.textContent=e.message;}
         finally{if(writing===task){writing=undefined;ui.draft.disabled=false;}}
     }
@@ -146,6 +146,7 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         clear();
         const current = settings(), recipe = template(), description = ui.description.value.trim(), line = text.value.trim();
         if (!recipe) return;
+        if (!designVoiceTarget(character.characterDraft(),presetId)) {ui.status.textContent=missingTarget;return;}
         if (!name.value.trim() || !line) {
             ui.status.textContent = '请先填写角色名和试听台词。';
             return;

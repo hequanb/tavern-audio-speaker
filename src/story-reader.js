@@ -118,7 +118,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
     }
     async function draftGuide({name,speakerId,character,targetVoice,basis,description,dailyTone,signal,previewOnly,onInputs}){
         const cfg=configPanel.config(), ctx=getContext();
-        if(!previewOnly && cfg.extractor==='off')throw new Error('请先在「人物与语气提取」选择宿主模型或独立文本模型。');
+        if(!previewOnly && cfg.extractor==='off')throw new Error('请在「人物与语气提取」启用并配置插件的文本模型。');
         const rows=[{name,...(speakerId && {speakerId})}];
         const floor=(ctx.chat||[]).findLastIndex(m=>m && !m.is_user && !m.is_system);
         const {candidates,books}=await meetingPeopleContext(rows,{cfg,settings:settings(),signal},ctx,floor);
@@ -129,7 +129,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             description,dailyTone,language:character.language,books:books.map(({name,text})=>({name,text}))};
         onInputs(inputs);
         if(previewOnly)return;
-        const raw=await readingModel(ctx,cfg,configPanel.secret,voiceDraftPreset,JSON.stringify(inputs),signal);
+        const raw=await readingModel(cfg,configPanel.secret,voiceDraftPreset,JSON.stringify(inputs),signal);
         signal.throwIfAborted();
         const g=parseVoiceDraft(raw,inputs);
         const source=basis || [character.roleNotes,profile.speechStyle,profile.personality,profile.background || profile.identity,books[0]?.text].filter(Boolean).join('；').slice(0,800);
@@ -510,7 +510,12 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         builtinWorkflowSettings:connection=>builtinWorkflowSettings(settings(),connection,workflows),
         diagnosticSettings:()=>({config:configPanel.config(),audioStorage:library.storageKind()}),
         previewText:raw=>publishedStory(raw).map(p=>p.text).join('\n'),binding:p=>bindVoice(p,settings()),connectionChanged:()=>{configPanel.reload();workflowEditor.reload();},
-        preview:args=>renderSpeech({text:args.text,tone:args.instructions},bindVoice(args.profile,args.settings)||{voice:args.settings.voice},args.settings,configPanel.config(),args.key,args.signal),
+        voiceBindingStatus:profile=>roleVoiceStatus(profile,settings(),configPanel.config()),
+        preview:args=>{
+            const cfg=configPanel.config();
+            const profile=dedicatedVoice(args.profile,args.settings,cfg) || defaultReadingVoice(args.settings,cfg);
+            return renderSpeech({text:args.text,tone:args.instructions},profile,args.settings,cfg,args.key,args.signal);
+        },
         dispose(){stop();design.dispose();readerPopup?.complete(null);observer.disconnect();view.cancelAnimationFrame(frame);
             autoBar?.remove();
             room.removeEventListener('message',hostMeeting);

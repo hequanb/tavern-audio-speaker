@@ -251,6 +251,7 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<a data-field="download" download="aistudio-tts.wav" hidden>下载 WAV</a></div>'
     + '<audio controls data-field="audio" hidden></audio></div></div></details>'
     + '<details><summary>角色音色</summary>'
+    + '<p class="aistudio-reading-hint">角色档案可以先保存，专属音色稍后再设。选中角色，填音色或选参考录音，再点「保存角色音色」。</p>'
     + '<label>编辑角色<select class="text_pole" data-field="edit"></select></label>'
     + '<details><summary>导入与导出人物设定</summary>'
     + '<p>请保留完整 ZIP 备份。打开可查看人物设定 JSON，并在 audio 文件夹试听已保存的参考录音。备份包含绑定的服务地址和模型名。</p>'
@@ -268,6 +269,7 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<p>多个别名用顿号（、）、中文逗号（，）或英文逗号（,）分隔。每个别名只绑定一个角色。填好后点「保存角色音色」。</p>'
     + '<p>插件用整条发言的署名匹配角色名或任一别名，忽略首尾空格和英文字母大小写。比如角色叫「林舟」，别名填「小舟、林舟姑娘」，这三个署名都用她的声音。老周说「我去找林舟」时，仍由老周朗读。</p></div>'
     + '<label>音色<input class="text_pole" data-field="voice" placeholder="Zephyr 或 voice_…"></label>'
+    + '<p class="aistudio-reading-hint" data-field="voiceBindingStatus" hidden></p>'
     + '<label>日常语气<input class="text_pole" data-field="instructions"></label>'
     + '<button type="button" class="menu_button" data-field="saveProfile">保存角色音色</button>'
     + '<label>音色试听台词<input class="text_pole" data-field="sampleText" value="雨停了。我们走吧，看看前面有什么。"></label>'
@@ -276,7 +278,7 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<details><summary>连接与默认声音</summary>'
     + '<p>这里连接实际生成声音的 TTS 服务。默认音色用于未知声线，或你允许回退的角色。</p>'
     + '<button type="button" class="menu_button" data-field="useComfy">使用本机 ComfyUI · VoxCPM2（三套内置工作流）</button>'
-    + '<p data-field="comfyHelp">一次配置朗读、声音设计和整轮多人。默认连接本机 8188，同一连接已保存的工作流优先。请先安装兼容的 VoxCPM2 节点与模型，在 ComfyUI 的 input 目录放置旁白、男声和女声的参考录音，或在角色设置里上传。</p>'
+    + '<p data-field="comfyHelp">一次配置朗读、声音设计和整轮多人。默认连接本机 8188。请先启动带兼容 VoxCPM2 节点与模型的 ComfyUI，然后选旁白试听。路人预设可另外绑定参考音。</p>'
     + '<label data-field="transportRow">接入方式<select class="text_pole" data-field="transport"><option value="speech">语音 API</option><option value="comfy">ComfyUI 工作流</option></select></label>'
     + '<label>服务地址<input class="text_pole" data-field="endpoint" spellcheck="false"></label>'
     + '<p data-field="endpointHelp"></p>'
@@ -424,6 +426,9 @@ function mount(container, getContext, startStory, version) {
         ui.name.value = selected?.name ?? '';
         ui.aliases.value = selected?.aliases?.join('、') ?? '';
         ui.voice.value = story?.binding ? (story.binding(selected)?.voice ?? '') : selected?.voice ?? '';
+        const voiceStatus=!selected?.presetId && story?.voiceBindingStatus?.(selected);
+        ui.voiceBindingStatus.hidden=!voiceStatus;
+        ui.voiceBindingStatus.textContent=voiceStatus || '';
         ui.instructions.value = selected?.instructions ?? '';
         story?.editProfile?.(selected);
     };
@@ -472,7 +477,7 @@ function mount(container, getContext, startStory, version) {
         refreshProfiles();
         ui.edit.value = ui.speaker.value = 'actor:' + name;
         ui.edit.onchange();
-        say('已保存「' + name + '」的音色和语气。');
+        say('已保存「' + name + '」的角色设定。');
         return true;
     }
     ui.saveProfile.onclick = () => saveEditedProfile();
@@ -570,7 +575,7 @@ function mount(container, getContext, startStory, version) {
         ui.transport.value='comfy';showTransport();
         ui.endpoint.value=reuse?current.endpoint:'http://127.0.0.1:8188';
         ui.model.value=reuse?current.model:'VoxCPM2';
-        ui.defaultVoice.value=reuse?current.voice:'tavern-narrator.wav';
+        ui.defaultVoice.value=reuse?current.voice:builtInDefaultVoice;
         if(saveConnection(true)){
             diagnosticEvent('preset','ok');
             say('已配置本机 ComfyUI。朗读、声音设计和整轮多人工作流都已就绪，已有自定义工作流优先。');
