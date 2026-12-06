@@ -176,6 +176,7 @@ test('the public plugin answers the story bridge and reads only verified visible
         assert.equal(messages.length,0);
         eventSource.emit(type,{type,id:'test',phase:'probe'});
         assert.equal(messages.at(-1).message,'ready');
+        assert.equal(messages.at(-1).startAtAnchor,true);
         send('probe');
         assert.equal(messages.length,2);
         send('open',{mode:'all',floor:3,rows:['伪造句子。'],anchor:0});
@@ -187,6 +188,8 @@ test('the public plugin answers the story bridge and reads only verified visible
         assert.deepEqual(reading.control.snapshot.map(({name,text})=>({name,text})),
             [{name:'',text:'雨停了。'},{name:'队长',text:'跟我来。'}]);
         assert.equal(reading.control.swipe,2);
+        send('open',{mode:'all',floor:3,rows,anchor:1});
+        assert.deepEqual(starts[1],{follow:false,anchor:1,restore:false,stored:false});
         send('open',{mode:'follow',floor:3,rows,anchor:0,paragraphMarks:true});
         await send('read',{anchor:1});
         assert.deepEqual(reads,[1]);

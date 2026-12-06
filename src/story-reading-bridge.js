@@ -20,7 +20,7 @@ export function attachStoryReadingBridge({panel,eventSource,latestMessage,line,a
         if(data?.type!==storyReadingEvent || typeof data.id!=='string' || !data.id || data.id.length>100)return;
         const status=fields=>reply({type:storyReadingEvent+':status',id:data.id,...fields});
         const notify=(message,anchor)=>status({message,anchor,line:line()});
-        if(data.phase==='probe')return notify('ready');
+        if(data.phase==='probe')return status({message:'ready',line:line(),startAtAnchor:true});
         if(data.phase==='open'){
             if(!Number.isSafeInteger(data.floor) || !['all','follow','stored'].includes(data.mode))return;
             const msg=latestMessage(data.floor);
@@ -42,7 +42,7 @@ export function attachStoryReadingBridge({panel,eventSource,latestMessage,line,a
                     notify(message,reading?.control===control?reading.currentAnchor ?? reading.target:-1);
                 }}};
             session={id:data.id,control};
-            return start(control,data.mode==='follow',data.mode==='follow'?data.anchor:0,false,data.mode==='stored');
+            return start(control,data.mode==='follow',data.mode==='stored'?0:data.anchor,false,data.mode==='stored');
         }
         if(session?.id!==data.id)return;
         const reading=active();
