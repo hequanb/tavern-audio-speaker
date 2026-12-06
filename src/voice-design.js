@@ -26,7 +26,7 @@ const voiceDraftPreset=[
     '第一项给出 voiceTarget，只能填「女声」「男声」或「中性声线」。输入 targetVoice 已指定时原样沿用。输入为「未指定」时，根据配音要求、档案或已有描述推导一个适合演绎的声线；缺乏明确方向时可以设计成中性声线。建议的声音只用于表演。',
     'description 首先写与 voiceTarget 一致的声线，再写年龄感（有依据时）、音区、共鸣或音质和咬字。中低音女声依然保持女声音色。若为中性声线，写可听见的质感。提交前核对 voiceTarget 和 description 使用同一声线；dailyTone 只写演绎方式。',
     'dailyTone 把本人性格、经历、和听者的关系或说话习惯落实为语速、停顿和句尾处理。比如对生人谨慎、对熟人健谈，可写「开口前稍停半拍，熟悉时接话更快」。避免按性别套性格。长期设定中不写当场心声或情绪。',
-    '只输出 JSON 对象，字段顺序为 {"voiceTarget":"…","description":"…","dailyTone":"…"}。'
+    '只输出一个 JSON 对象，包含 voiceTarget、description 和 dailyTone。'
 ].join('\n');
 
 const voiceTargetCues={
@@ -37,9 +37,13 @@ const voiceTargetCues={
 
 function parseVoiceDraft(raw,inputs,engine='vox'){
     const g=JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,''));
-    if(typeof g?.description!=='string' || !g.description.trim() || typeof g.dailyTone!=='string' || !g.dailyTone.trim())
-        throw new Error('模型没有给出声音描述和日常语气，请重新起草。');
-    const description=g.description.trim();
+    const tts=speechTts(g?.tts,inputs.sampleText || '',engine);
+    const draftedDescription=typeof g?.description==='string' ? g.description.trim() : '';
+    const draftedTone=typeof g?.dailyTone==='string' ? g.dailyTone.trim() : '';
+    if(!tts?.instructions && (!draftedDescription || (engine==='fish' && !draftedTone)))
+        throw new Error('模型没有给出可用的试音指令或声音描述，请重新起草。');
+    const description=draftedDescription || inputs.description?.trim() || '';
+    const dailyTone=draftedTone || inputs.dailyTone?.trim() || '';
     const fixed=Object.hasOwn(voiceTargetCues,inputs.targetVoice) ? inputs.targetVoice : '';
     const suggested=Object.hasOwn(voiceTargetCues,g.voiceTarget) ? g.voiceTarget : '';
     const cues=Object.entries(voiceTargetCues).filter(([,cue])=>cue.test(description));
@@ -49,17 +53,12 @@ function parseVoiceDraft(raw,inputs,engine='vox'){
         (described && described!==target) || conflictsWithVoiceTarget(target,description)));
     const prefix=target && !voiceConflict && !voiceTargetCues[target].test(description) ? target+'。' : '';
     return {voiceTarget:target,description:(prefix+description).slice(0,500),
-        dailyTone:g.dailyTone.trim().slice(0,240),voiceConflict,...(engine==='fish' && {fishTags:fishTags(g.fishTags),tts:speechTts(g.tts,inputs.sampleText || '',engine)})};
+        dailyTone:dailyTone.slice(0,240),voiceConflict,...(engine==='fish' && {fishTags:fishTags(g.fishTags)}),...(tts && {tts})};
 }
 
 function voiceDesignDirection(character,description,dailyTone,presetId) {
-    const facts={...character.dossier,gender:character.gender,personality:character.personalityOverride || character.dossier.personality,
-        language:character.language || character.dossier.language};
-    const target=designVoiceTarget(character,presetId);
-    const missingTarget=target && !voiceTargetCues[target].test(description) ? target : '';
-    const voice=[missingTarget,description.trim()].filter(Boolean).join('，');
-    if(!voice && !dailyTone.trim())return '';
-    return naturalSpeechDirection({voiceGuide:{description:voice,dailyTone}},'','',facts.language);
+    const voice=description.trim() || designVoiceTarget(character,presetId);
+    return voice ? joinVoxDirections(voice,dailyTone) : '';
 }
 
 const designModelNames={fish:'Fish S2-Pro FP8',vox:'VoxCPM2'};
@@ -112,9 +111,10 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         + '<p class="aistudio-reading-hint">配音依据供文本 LLM 起草，并随角色保存。「自动」可以起草，也可以直接生成样音。已有明确声线时会沿用，也可以直接用手写的声音描述来试听。</p>'
         + '<details><summary>查看文本 LLM 的资料和当前提示词</summary><button data-design="inspect" type="button" class="menu_button">预览本角色的 LLM 资料</button><pre data-design="material" style="white-space:pre-wrap"></pre><pre data-design="preset" style="white-space:pre-wrap"></pre></details>'
         + '<button type="button" class="menu_button" data-design="draft">请文本 LLM 起草声线与日常语气</button>'
-        + '<label>声音描述<textarea data-design="description" rows="2" class="text_pole" placeholder="例如：年轻女药师，声音清亮偏低，咬字轻柔从容"></textarea></label>'
+        + '<label>声音描述<textarea data-design="description" rows="2" class="text_pole" placeholder="例如：年轻女药师，声音清亮偏低，咬字清晰"></textarea></label>'
         + '<label data-design="fishRow" hidden>Fish 声音标签<textarea data-design="fishTags" rows="2" class="text_pole" placeholder="young adult male voice, nasal, raspy"></textarea><small>用英文逗号或换行分开。保存后用于 Fish 试音和这个角色的朗读。</small></label>'
         + '<label data-design="fishSampleRow" hidden>Fish 试音文本<textarea data-design="fishSample" rows="3" class="text_pole" placeholder="[raspy] 别开门。[short pause] 楼下有人。"></textarea><small>可直接编辑发送给 Fish 的内容。留空时使用当前标签和上方试听台词。</small></label>'
+        + '<details data-design="naturalRow" hidden><summary>自定义试音指令（可选）</summary><label>覆盖本次试音的声音描述和日常语气<textarea data-design="naturalInstruction" rows="3" maxlength="1000" class="text_pole"></textarea></label><small>留空时用「声音描述」和「日常语气」生成样音。已有的自定义试音指令可在这里查看和修改。</small></details>'
         + '<button type="button" class="menu_button" data-design="guideSave">保存角色配音设定</button>'
         + '<details><summary>查看本次实际发送的声音设计指令</summary><pre data-design="direction" style="white-space:pre-wrap"></pre></details>'
         + '<div class="aistudio-tts-actions"><button type="button" class="menu_button" data-design="generate">生成并试听</button>'
@@ -164,7 +164,7 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
     const direction=({recipe,cfg}=previewConnection())=>{
         const facts=character.characterDraft();
         if(cfg.engine==='fish' || recipe?.fishSample)return ui.fishSample.value.trim() || fishText(text.value.trim(),editedTags());
-        return voiceDesignDirection(facts,ui.description.value,daily.value,presetId);
+        return ui.naturalInstruction.value.trim() || voiceDesignDirection(facts,ui.description.value,daily.value,presetId);
     };
     function refreshDirection(){ui.direction.textContent=direction() || '填写人物设定或声音描述后，这里将显示发给声音设计工作流的指令。';}
     const identity = () => {
@@ -177,13 +177,14 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         const {current,cfg,recipe,error}=previewConnection();
         ui.generate.disabled=!recipe;
         ui.fishRow.hidden=ui.fishSampleRow.hidden=cfg.engine!=='fish' && !recipe?.fishSample;
+        ui.naturalRow.hidden=!ui.fishRow.hidden;
         ui.addressRow.hidden=ui.model.value==='follow';
         if(!ui.addressRow.hidden)ui.address.placeholder=rememberedDesignConnection(settings(),ui.model.value)?.endpoint || 'http://127.0.0.1:8189';
         ui.preset.textContent=voiceDraftSystem(cfg);
         if(error){ui.help.textContent=error;return;}
         const service='样音由 '+current.model+'（'+current.endpoint+'）生成。';
         if(recipe?.fishSample)ui.help.textContent=service+'Fish 会按声音标签试做一条样音。试听满意后，可以保存为角色参考音。';
-        else if(recipe)ui.help.textContent=service+'可展开下方预览核对声音描述和演绎指令。';
+        else if(recipe)ui.help.textContent=service+'生成样音时使用「声音描述」和「日常语气」。可在下方自定义试音指令。';
         else if(cfg.engine==='fish')ui.help.textContent=service+'内置 Fish 工作流用于参考音克隆。可上传参考音，再点「试听当前音色」。';
         else ui.help.textContent=service+'生成样音需要当前连接提供声音设计工作流和参考录音朗读能力。';
     }
@@ -211,9 +212,10 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         loadedTags=profile?.voiceGuide?.fishTags;
         ui.fishTags.value=initialTags=roleFishTags(profile).join(', ');
         ui.fishSample.value='';
+        ui.naturalInstruction.value=profile?.voiceGuide?.designInstructions || '';
         clear();
     }
-    const inputs=[name,text,daily,ui.description,ui.basis,ui.fishTags,ui.fishSample,...character.characterInputs];
+    const inputs=[name,text,daily,ui.description,ui.basis,ui.fishTags,ui.fishSample,ui.naturalInstruction,...character.characterInputs];
     const clearPreparedSample=()=>{ui.fishSample.value='';refreshDirection();};
     for (const input of inputs) input.addEventListener('input',clear);
     for (const input of [text,ui.fishTags])input.addEventListener('input',clearPreparedSample);
@@ -235,10 +237,12 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
             if(!targetVoice && g.voiceTarget)character.setVoiceTarget(g.voiceTarget);
             ui.description.value=g.description;daily.value=g.dailyTone;ui.basis.value=g.basis;
             if(g.fishTags){ui.fishTags.value=g.fishTags.join(', ');ui.fishSample.value=g.tts?.text || '';}
+            if(cfg.engine!=='fish')ui.naturalInstruction.value=g.tts?.instructions || '';
             refreshDirection();
             const label=g.voiceTarget ? (targetVoice?'目标声线：':'建议声线：')+g.voiceTarget+'。' : '';
             ui.status.textContent=label+'已填入声音描述和日常语气。'+
                 (g.fishTags ? (g.fishTags.length?'已填入 Fish 声音标签。':'可手动补充 Fish 声音标签。') : '')+
+                (cfg.engine!=='fish' && g.tts?.instructions?'已填入自定义试音指令。':'')+
                 (g.voiceConflict?'草稿里的声线有出入，请试听前核对。':'可修改后保存。');
         }catch(e){if(writing===task)ui.status.textContent=e.message;}
         finally{if(writing===task){writing=undefined;ui.draft.disabled=false;}}
@@ -271,7 +275,7 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
             await character.readCharacter();
             task.signal.throwIfAborted();
             const target=identity();
-            if(!instruction)throw new Error('请填写声音描述或日常语气，也可先请文本 LLM 从人物档案起草。');
+            if(!instruction)throw new Error('请填写声音描述，或请文本 LLM 从人物档案起草。');
             const token = await key(current);
             task.signal.throwIfAborted();
             const blob = await traceDiagnostic('voice.design',()=>current.transport==='comfy' ?
@@ -318,7 +322,8 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
     };
     editProfile(null);
     return {editProfile,refreshDirection,guide:()=>({basis:ui.basis.value.trim(),description:ui.description.value.trim(),
-        ...((loadedTags || ui.fishTags.value!==initialTags) && {fishTags:editedTags()})}), pause(){
+        ...((loadedTags || ui.fishTags.value!==initialTags) && {fishTags:editedTags()}),
+        ...(ui.naturalInstruction.value.trim() && {designInstructions:ui.naturalInstruction.value.trim()})}), pause(){
         if (pending) clear();
         else ui.audio.pause();
     }, dispose(){

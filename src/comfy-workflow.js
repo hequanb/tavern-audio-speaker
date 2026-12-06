@@ -110,6 +110,14 @@ function withVoxDefaultReference(flow) {
     return {...flow,bindings:{...flow.bindings,reference:JSON.stringify([audioId,'audio'])}};
 }
 
+function usesVoxCPM(settings,cfg) {
+    if(cfg.engine==='fish')return false;
+    if(settings.transport!=='comfy')return /^voxcpm2$/iu.test(settings.model || '');
+    const flow=cfg.forWholeRound ? cfg.roundWorkflow : cfg.speechWorkflow || cfg.roundWorkflow;
+    return Boolean(flow?.output && Object.values(reachableWorkflow(flow)).some(node=>
+        /^RunningHub_VoxCPM_(?:Generate|MultiSpeaker(?:_ListReference)?)$/u.test(node.class_type)));
+}
+
 function wholeWorkflowReferences(flow) {
     return Boolean(flow?.output && (workflowHas(flow,'dialogue') || Object.values(reachableWorkflow(flow))
         .some(n=>['RunningHub_VoxCPM_MultiSpeaker','RunningHub_VoxCPM_MultiSpeaker_ListReference','FishS2MultiSpeakerTTS'].includes(n.class_type))));
@@ -351,6 +359,10 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
             values.dialogue=JSON.stringify(round.lines.map(l=>({...l,voice:cast[l.slot-1].profile.voice||'',reference:cast[l.slot-1].file})));
         }
         const graph=workflowGraph(flow,values);
+        for(const node of Object.values(graph)){
+            if(node.class_type==='RunningHub_VoxCPM_Generate' && node.inputs.ultimate_clone!==true &&
+                typeof node.inputs.reference_audio_text==='string')node.inputs.reference_audio_text='';
+        }
         if(fishSpeech)for(const node of Object.values(graph)){
             if(!['FishS2TTS','FishS2VoiceCloneTTS'].includes(node.class_type))continue;
             if(node.inputs.max_new_tokens===0)node.inputs.max_new_tokens=fishTokenLimit(text);
@@ -440,6 +452,8 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
 
 async function wholeMeetingClip(plan,runtime){
     const {cfg,settings,library,signal}=runtime;
+    const roundConfig={...cfg,forWholeRound:true};
+    roundConfig.voxPerformance=usesVoxCPM(settings,roundConfig);
     const cast=[],lines=[],roles=new Map(),speakers=[];
     for(const row of plan.segments){
         const preset=speakerPreset(row.speaker);
@@ -449,14 +463,14 @@ async function wholeMeetingClip(plan,runtime){
         else if(row.speakerId)id='id:'+row.speakerId;
         else id='name:'+normalizedName(findProfile(settings.profiles,row.speaker)?.name||row.speaker);
         if(!roles.has(id)){
-            const profile=voiceFor(row,settings,{...cfg,forWholeRound:true});
-            const control=naturalSpeechDirection(profile,'',settings.instructions,profile.language);
+            const profile=voiceFor(row,settings,roundConfig);
+            const control=speechDirection({},profile,settings,roundConfig,profile.language);
             roles.set(id,cast.length+1);cast.push({profile,control,tags:roleFishTags(profile)});
         }
         speakers.push(row.turnSpeaker ?? id);
         const slot=roles.get(id),profile=cast[slot-1].profile;
         lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:row.text,anchor:row.anchor,fishScript:row.tts?.text,
-            control:row.tts?.instructions || naturalSpeechDirection(profile,row.tone,settings.instructions,row.language || profile.language)});
+            control:speechDirection(row,profile,settings,roundConfig,row.language || profile.language)});
     }
     if(!lines.length)throw new Error('这一轮没有可合成的发言。');
     const originalHash=await readingHash(['whole-meeting',voiceService(settings),cfg.roundWorkflow,lines,cast.map(r=>[r.control,r.tags,r.profile.voice,r.profile.referenceText,r.profile.referenceAudio])]);

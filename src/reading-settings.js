@@ -15,6 +15,7 @@ function readerConfig(context,settings=readSettings(context)) {
         if(reading.roundWorkflow)reading.roundWorkflow=withFishChineseDefault(reading.roundWorkflow,'roundWorkflow');
     }
     reading.engine=ttsEngine(settings,reading);
+    reading.voxPerformance=usesVoxCPM(settings,reading);
     reading.promptPreset=activePromptPreset(settings,reading.engine);
     reading.voiceDefaults=Object.fromEntries(voicePresets.map(preset=>{
         const profile=resolveVoicePreset(settings,preset,reading);

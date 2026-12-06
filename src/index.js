@@ -302,7 +302,7 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<p>插件用整条发言的署名匹配角色名或任一别名，忽略首尾空格和英文字母大小写。比如角色叫「林舟」，别名填「小舟、林舟姑娘」，这三个署名都用她的声音。老周说「我去找林舟」时，仍由老周朗读。</p></div>'
     + '<label>音色<input class="text_pole" data-field="voice" placeholder="Zephyr 或 voice_…"></label>'
     + '<p class="aistudio-reading-hint" data-field="voiceBindingStatus" hidden></p>'
-    + '<label>日常语气<input class="text_pole" data-field="instructions"></label>'
+    + '<label>日常语气<input class="text_pole" data-field="instructions" placeholder="例如：语速偏慢，句尾轻收"><small>记录角色平时的语速、停顿和收尾习惯，用于生成样音和日常演绎。朗读时优先符合当句情境。</small></label>'
     + '<button type="button" class="menu_button" data-field="saveProfile">保存角色音色</button>'
     + '<label>音色试听台词<input class="text_pole" data-field="sampleText" value="雨停了。我们走吧，看看前面有什么。"></label>'
     + '<button type="button" class="menu_button" data-field="samplePlay">试听当前音色</button>'
@@ -517,8 +517,9 @@ function mount(container, getContext, startStory, version) {
         const scope = profileScope(getContext());
         let profile = { ...previous, name, aliases, voice, instructions: value('instructions') };
         const guide=story?.guide?.();
-        if(guide && (guide.basis || guide.description || guide.fishTags?.length || profile.instructions || previous?.voiceGuide)){
+        if(guide && (guide.basis || guide.description || guide.fishTags?.length || guide.designInstructions || profile.instructions || previous?.voiceGuide)){
             const changed=guide.basis!==previous?.voiceGuide?.basis || guide.description!==previous?.voiceGuide?.description || profile.instructions!==previous?.instructions ||
+                guide.designInstructions!==previous?.voiceGuide?.designInstructions ||
                 JSON.stringify(guide.fishTags)!==JSON.stringify(previous?.voiceGuide?.fishTags);
             profile.voiceGuide={...guide,dailyTone:profile.instructions,origin:changed || designed?.guideOnly?'manual':previous?.voiceGuide?.origin||'manual'};
         }

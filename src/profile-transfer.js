@@ -93,7 +93,7 @@ function portableProfile(source,preset=false) {
     if(!isProfileRecord(source))throw new Error('文件里有无法识别的人物设定。');
     const profile=profileText(source,['instructions','language','voiceTarget','personalityOverride','roleNotes']);
     if(isProfileRecord(source.voiceGuide)){
-        profile.voiceGuide=profileText(source.voiceGuide,['basis','description','dailyTone','origin']);
+        profile.voiceGuide=profileText(source.voiceGuide,['basis','description','dailyTone','origin','designInstructions']);
         if(Array.isArray(source.voiceGuide.fishTags))profile.voiceGuide.fishTags=source.voiceGuide.fishTags
             .filter(tag=>typeof tag==='string' && tag.length<=48).slice(0,6);
     }

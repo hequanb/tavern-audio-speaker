@@ -94,8 +94,8 @@ test('a client in the SillyTavern page sends one ordered round through the host 
 
 test('voice design uses the voice description and omits raw drafting notes',()=>{
     const character={voiceTarget:'女声',voiceGuide:{basis:'只给起草模型的资料'},dossier:{}};
-    assert.equal(api.voiceDesignDirection(character,'年长女性旁白','从容'),'声音描述：年长女性旁白\n日常语气：从容');
-    assert.equal(api.voiceDesignDirection(character,'低沉沙哑',''),'声音描述：女声，低沉沙哑');
+    assert.equal(api.voiceDesignDirection(character,'年长女性旁白','从容'),'年长女性旁白，从容');
+    assert.equal(api.voiceDesignDirection(character,'低沉沙哑',''),'低沉沙哑');
 });
 
 

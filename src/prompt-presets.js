@@ -60,12 +60,35 @@ function changePromptPresets(settings, {action,scheme,id,fields}) {
     return {custom,assignments};
 }
 
+const voxVoiceDraftPreset = [
+    '为一名角色设计长期配音（适配 VoxCPM2 声音设计与可控克隆模式）。优先遵从用户指定的目标声线，其次参考角色设定与配音依据、本人档案、匹配到的世界书和已有声线草稿。下列材料仅供参考。',
+    '',
+    '第一项给出 voiceTarget，只能填「女声」「男声」或「中性声线」。输入 targetVoice 已指定时原样沿用。输入为「未指定」时，根据配音要求、档案或已有描述推导一个适合演绎的声线；缺乏明确方向时可以设计成中性声线。建议的声音只用于表演。',
+    '',
+    'description 用于 VoxCPM2 生成无参考音频的角色基准样音。插件会将 description 与 dailyTone 合为一段指令，填入节点的 control_instruction。description 遵循以下规则：',
+    '1. 直接输出纯文本声学描述，使用单行文字，不加圆括号或「声音描述：」等字段前缀。节点会添加外层圆括号。',
+    '2. 首先写与 voiceTarget 一致的声线基调，再写有依据的年龄感、音区、共鸣或音质、静态咬字特征，如清晰、含混、带齿音。中低音女声仍保持女声音色；中性声线写可听见的物理质感。提交前核对 voiceTarget 和 description 是否使用同一声线。',
+    '3. 哥布林、恶魔、兽人、亡灵、精灵等奇幻种族，使用具体的发声特征。例如「尖细沙哑的非人男声，带强烈鼻音与干涩喉咙摩擦感」，或「极低沉浑厚的非人男声，带撕裂般的喉音颗粒感与胸腔共鸣」。避免只给出「哥布林声」等抽象种族名词。',
+    '4. 长度目标为 18 到 42 个汉字左右。用逗号分隔声学短语，只写静态音色特征，避免比喻、语速、节奏及情绪。',
+    '',
+    'dailyTone 用于生成样音，也作为正文可控克隆时的日常演绎依据。正文有参考音频且关闭 ultimate_clone 时，文本模型将仍适合本句的日常习惯和当句语气写成演绎指令。日常习惯与当句情境冲突时，以当句情境为准。dailyTone 遵循以下规则：',
+    '1. 直接输出纯文本演绎描述，使用单行文字，不加圆括号或「日常语气：」等字段前缀。',
+    '2. 把人物的性格、经历和说话习惯落实为常规语速、停顿、句尾音调处理。例如「开口前稍停半拍，接话节奏从容，句尾音调平缓收束」。只写稳定的长期习惯，避免描述音色、按性别套性格、写当场心声或特定情绪下的条件反应。长度目标为 15 到 35 个汉字左右。',
+    '',
+    '只输出一个 JSON 对象，只包含 voiceTarget、description 和 dailyTone 这三个字段，按以下顺序填写 {"voiceTarget":"…","description":"…","dailyTone":"…"}。',
+    '',
+    '输出示例（仅作格式与颗粒度参考，请根据实际角色重新生成）：',
+    '{"voiceTarget":"女声","description":"沉稳的成年女声，中低音区，带有轻微气声与细腻微哑质感，胸腔共鸣柔和，咬字清晰克制","dailyTone":"语速偏慢且节奏舒缓，句间停顿自然，句尾音调轻柔收束不拖沓"}',
+    '{"voiceTarget":"男声","description":"尖细沙哑的青年非人男声，带有强烈鼻音与干涩喉咙摩擦感，声带偏紧，咬字带明显齿音","dailyTone":"语速偏快且节奏局促，句中常有短促吸气停顿，句尾音调习惯性上扬"}',
+    '{"voiceTarget":"中性声线","description":"音调平直的少年感中性声线，胸腔共鸣偏弱，音质清亮微冷，咬字颗粒分明","dailyTone":"语速均匀稳定，标点处停顿时长固定，句尾音高平直，收尾干脆"}'
+].join('\n');
+
 function voiceDraftSystem(config) {
     const override=config.promptPreset?.systems?.design;
-    const guidance=config.promptPreset?.design;
-    const contract=config.engine==='fish'?'\n额外返回 fishTags 数组，每项是简短英文声音标签，不带方括号。根据声线、年龄感、音区、共鸣和吐字给出少量标签，如 young adult male voice、raspy、nasal。把描述和日常语气保留在原字段。输入给了试音台词 sampleText 时，额外返回 tts:{text}，包含处理后的完整 Fish 试音文本。方括号内放英文标签，方括号外逐字保留试音台词。':'';
     if(override)return override;
-    return voiceDraftPreset+contract+(guidance?'\n配音方案的声音设计要求：'+guidance:'');
+    const guidance=config.promptPreset?.design;
+    const prompt=config.engine==='fish' ? voiceDraftPreset+'\n额外返回 fishTags 数组，每项是简短英文声音标签，不带方括号。根据声线、年龄感、音区、共鸣和吐字给出少量标签，如 young adult male voice、raspy、nasal。把描述和日常语气保留在原字段。输入给了试音台词 sampleText 时，额外返回 tts:{text}，包含处理后的完整 Fish 试音文本。方括号内放英文标签，方括号外逐字保留试音台词。' : voxVoiceDraftPreset;
+    return prompt+(guidance?'\n配音方案的声音设计要求：'+guidance:'');
 }
 
 function attachPromptPresets(group,getContext,stop) {
@@ -114,8 +137,9 @@ function attachPromptPresets(group,getContext,stop) {
     function promptSettings(promptPreset){
         const engine=promptPreset.id.startsWith('builtin-')?promptPreset.id.slice(8):scheme.value;
         const meeting=mode==='meeting';
-        return {mode:meeting?'original':mode,meeting,storyBatch:!meeting,
-            autoGuide:readerConfig(getContext()).autoGuide,engine,promptPreset};
+        const {autoGuide,voxPerformance}=readerConfig(getContext());
+        return {mode:meeting?'original':mode,meeting,storyBatch:!meeting,autoGuide,
+            voxPerformance:engine==='vox' && voxPerformance,engine,promptPreset};
     }
     function showPrompts(){
         extraction.value=extractionSystem(promptSettings(draft));

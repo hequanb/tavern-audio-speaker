@@ -3,7 +3,7 @@
 async function storyParagraphs(source,cfg) {
     const seen=new Map();
     const fingerprint=[source.identity,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books];
-    if(cfg.engine)fingerprint.push(cfg.engine,cfg.voiceDefaults,'ready-tts-v1');
+    if(cfg.engine)fingerprint.push(cfg.engine,cfg.voiceDefaults,cfg.voxPerformance?'ready-vox-style-v1':'ready-tts-v1');
     if(cfg.engine==='fish')fingerprint.push(cfg.maxChars);
     const guidance=extractionOverride(cfg) || cfg.promptPreset?.extraction;
     if(guidance)fingerprint.push(guidance);
@@ -81,7 +81,7 @@ async function loadReadingPlan(source,runtime,signal) {
     if(missing.length){
         // An exact 0.5.22 cache hit can seed the per-paragraph records without another request.
         const legacyKey='plan-'+await readingHash([3,source.identity,units,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books]);
-        const old=extractionOverride(cfg) || cfg.promptPreset?.extraction ? null : await library.record(legacyKey);
+        const old=cfg.voxPerformance || extractionOverride(cfg) || cfg.promptPreset?.extraction ? null : await library.record(legacyKey);
         const migrate=old?.plan && (offline || old.fingerprint===await readingHash([candidates,books]));
         if(offline && !migrate)throw offline;
         const start=runtime.startAnchor||0;
@@ -231,7 +231,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         const saved=Promise.all(jobs).then(async()=>{
             signal.throwIfAborted();
             chunks.forEach((_,i)=>{hashes[i]=slot.hashes?.[i] ?? queue.hash(i);});
-            await library.saveRecord(p.recordingKey,{chunks,hashes});
+            await library.saveRecord(p.recordingKey,{chunks,hashes,...(cfg.voxPerformance && {voxPerformance:true})});
             if(cfg.maxFiles || cfg.maxMiB){
                 const retained=await library.record(p.recordingKey);
                 if(Object.keys(retained?.hashes||{}).length!==chunks.length){mark(p.anchor,'录音待补齐');return;}
@@ -284,13 +284,18 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     }
     async function reuseRecordings(){
         const queue=audioQueue(runtime),recorded=new Set();
+        const legacyVoxQueue=cfg.voxPerformance && audioQueue({...runtime,cfg:{...cfg,voxPerformance:false}});
         await Promise.all(paragraphs.map(async p=>{
             let record;
             try{
                 record=await readRecording(p);
                 if(!record?.chunks?.length)return;
-                const exact=await Promise.all(record.chunks.map(async(row,i)=>
-                    record.hashes?.[i]===await queue.identify(row)));
+                const previous=legacyVoxQueue && !record.voxPerformance;
+                const expected=previous ? legacyVoxQueue : queue;
+                const exact=await Promise.all(record.chunks.map(async(row,i)=>{
+                    const hash=record.hashes?.[i];
+                    return hash===await expected.identify(row) && (!previous || Boolean(await library.clip(hash)));
+                }));
                 if(!exact.every(Boolean))return;
             }catch{ return; }
             signal.throwIfAborted();

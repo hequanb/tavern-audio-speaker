@@ -330,13 +330,26 @@ async function contextForFloor(context, floor, cfg, units, profiles) {
     return { candidates, books };
 }
 
+function joinVoxDirections(first,second) {
+    const a=first.trim(),b=second.trim();
+    return a && b && a!==b ? a.replace(/[。；，,.!?！？;]+$/u,'')+'，'+b : a || b;
+}
+
+function speechDirection(segment,profile,settings,cfg,language) {
+    if(segment.tts?.instructions)return segment.tts.instructions;
+    if(!(cfg.voxPerformance ?? usesVoxCPM(settings,cfg)))
+        return naturalSpeechDirection(profile,segment.tone,settings.instructions,language);
+    const daily=voxDailyTone(profile.instructions || profile.voiceGuide?.dailyTone);
+    return joinVoxDirections(daily,segment.tone || '') || settings.instructions?.trim() || '';
+}
+
 function speechInput(segment,profile,settings,cfg) {
     const language=segment.language || profile.language || '';
     const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
     const text=fish && settings.transport!=='comfy'
         ? segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone) : segment.text;
     const tone=fish ? (settings.transport==='comfy'?segment.tone || '':'')
-        : segment.tts?.instructions || naturalSpeechDirection(profile,segment.tone,settings.instructions,language);
+        : speechDirection(segment,profile,settings,cfg,language);
     return {profile,text,tone,language,...(fish && {fishScript:segment.tts?.text})};
 }
 
@@ -513,7 +526,7 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
         return source;
     });
     const fingerprint=[6,runtime.archiveKey,units,sourceActors,books,cfg.autoGuide,cfg.extractor,cfg.llmUrl,cfg.llmModel];
-    fingerprint.push(cfg.engine || 'vox',cfg.voiceDefaults,'ready-tts-v1');
+    fingerprint.push(cfg.engine || 'vox',cfg.voiceDefaults,cfg.voxPerformance?'ready-vox-style-v1':'ready-tts-v1');
     if(cfg.engine==='fish')fingerprint.push(cfg.maxChars);
     const guidance=extractionOverride({...cfg,meeting:true}) || cfg.promptPreset?.extraction;
     if(guidance)fingerprint.push(guidance);
@@ -583,7 +596,7 @@ function audioQueue(runtime) {
         }
         const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
         const cue=fish?segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone)
-            : segment.tts?.instructions || naturalSpeechDirection(profile,segment.tone,settings.instructions,segment.language || profile.language);
+            : speechDirection(segment,profile,settings,cfg,segment.language || profile.language);
         return readingHash([signature,segment.text,segment.language,segment.tone,cue]);
     }
     async function load(segment,index) {
