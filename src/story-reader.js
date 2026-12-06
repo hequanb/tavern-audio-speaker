@@ -7,6 +7,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         error=>diagnosticError('storage',error));
     const controls=new Map(), subscriptions=[];
     let active=null, ahead=null, live=null, readerPopup=null, frame=0, audioUrl='', scrollTimer, gestureUntil=0;
+    let generationTimer;
     let generation=null, pendingStory=null, autoBar=null;
     const configPanel=readerPanel(panel,getContext,library,stop,say,meetingRule,openReader,()=>refreshProfiles(true),licenseComment);
     const profileFields=attachVoiceFields(panel,settings,configPanel.config,async(name,speakerId)=>{
@@ -348,17 +349,37 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         if(chatId()!==job.chat || msg?.mes!==job.raw || (msg?.swipe_id||0)!==job.swipe || configPanel.config().autoStory!=='on')return;
         void start(autoStoryControl(job.floor,msg,job.pieces),false,0);
     }
+    function clearGeneration(){
+        clearTimeout(generationTimer);
+        generationTimer=undefined;
+        generation=null;
+    }
     function queueFinishedStory(){
         const turn=generation;
         if(!turn?.ended || turn.floor===undefined)return;
-        if(events.CHARACTER_MESSAGE_RENDERED && turn.rendered!==turn.floor)return;
-        if(chatId()===turn.chat && getContext().streamingProcessor?.isFinished===false)return;
-        generation=null;
-        if(chatId()!==turn.chat || configPanel.config().autoStory!=='on' || !settings().model || live?.isOpen() || readerPopup || (active && !active.control.automatic))return;
+        if(chatId()!==turn.chat || configPanel.config().autoStory!=='on'){clearGeneration();return;}
+        const streaming=getContext().streamingProcessor?.isFinished===false;
+        const waitingForRender=events.CHARACTER_MESSAGE_RENDERED && turn.rendered!==turn.floor;
+        if(streaming || waitingForRender){
+            // Give the host time to finish its postprocessing when rendering is delayed or omitted.
+            const elapsed=Date.now()-(turn.waitStarted ??= Date.now());
+            const remaining=(streaming?5000:350)-elapsed;
+            if(remaining>0){
+                generationTimer??=setTimeout(()=>{
+                    generationTimer=undefined;
+                    queueFinishedStory();
+                },Math.min(remaining,250));
+                return;
+            }
+            if(streaming)return;
+        }
+        clearGeneration();
+        if(!settings().model || live?.isOpen() || readerPopup || (active && !active.control.automatic))return;
         const msg=latestMessage(turn.floor);
         if(!msg || msg.is_user || msg.is_system || !msg.mes?.trim())return;
         const pieces=publishedStory(msg.mes);
         if(!pieces.length)return;
+        diagnosticEvent('story.auto','accepted',{mode:turn.rendered===turn.floor?'rendered':'received',items:pieces.length});
         pendingStory={chat:turn.chat,floor:turn.floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces};
         startPendingStory();
     }
@@ -493,10 +514,11 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
     listen(events.MESSAGE_SENT,()=>live.close());
     // Final chat events below are exported by SillyTavern.
     listen(events.GENERATION_STARTED,(type,_params,dryRun)=>{
+        clearGeneration();
         generation=!dryRun && type!=='impersonate' && configPanel.config().autoStory==='on' && chatId()
             ? {chat:chatId(),ended:false} : null;
     });
-    listen(events.GENERATION_STOPPED,()=>{generation=null;});
+    listen(events.GENERATION_STOPPED,clearGeneration);
     listen(events.GENERATION_ENDED,()=>{if(generation)generation.ended=true;schedule();});
     listen(events.MESSAGE_RECEIVED,floor=>{
         if(generation && Number.isSafeInteger(floor) && floor>=0)generation.floor=floor;
@@ -506,7 +528,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         if(generation && Number.isSafeInteger(floor) && floor>=0)generation.rendered=floor;
         schedule();
     });
-    listen(events.CHAT_CHANGED,()=>{generation=null;stop();autoBar?.remove();autoBar=null;stopPreview();readerPopup?.complete(null);configPanel.reload();refreshProfiles(true);schedule();});
+    listen(events.CHAT_CHANGED,()=>{clearGeneration();stop();autoBar?.remove();autoBar=null;stopPreview();readerPopup?.complete(null);configPanel.reload();refreshProfiles(true);schedule();});
     for(const ev of ['MESSAGE_SENT','MESSAGE_UPDATED','MESSAGE_EDITED','MESSAGE_SWIPED','MESSAGE_DELETED'])listen(events[ev],schedule);
     sync();
     return {stop,...profileFields,guide:design.guide,editProfile(p){profileFields.editProfile(p);design.editProfile(p);},
@@ -519,7 +541,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             const profile=dedicatedVoice(args.profile,args.settings,cfg) || defaultReadingVoice(args.settings,cfg);
             return renderSpeech({text:args.text,tone:args.instructions},profile,args.settings,cfg,args.key,args.signal);
         },
-        dispose(){stop();design.dispose();readerPopup?.complete(null);observer.disconnect();view.cancelAnimationFrame(frame);
+        dispose(){clearGeneration();stop();design.dispose();readerPopup?.complete(null);observer.disconnect();view.cancelAnimationFrame(frame);
             autoBar?.remove();
             room.removeEventListener('message',hostMeeting);
             disposeStoryReading();
