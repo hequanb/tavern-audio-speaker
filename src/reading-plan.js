@@ -256,7 +256,8 @@ export function finishPlan(units, answer, mode, candidates, meeting=false, guide
         const anonymous = ['UNKNOWN|男声','UNKNOWN|女声','UNKNOWN'].includes(actor);
         const dialogue = unit.dialogue || Boolean(actor && actor !== '旁白');
         let speaker = unit.name || (dialogue ? (anonymous || named ? actor : 'UNKNOWN') : '');
-        if(meeting && (['transient','uncertain'].includes(row.cast) || (!row.cast && anonymous))){
+        const cast=typeof row.cast==='string' ? row.cast : row.cast?.type;
+        if(meeting && (['transient','uncertain'].includes(cast) || (!cast && anonymous))){
             const dossier=candidates.find(c=>(c.name===unit.name || c.signature===unit.name) && c.speakerId===unit.speakerId);
             if(!dossier?.bound && !dossier?.profile?.companion){
                 speaker=guestVoice(unit.name,dossier,actor);
@@ -269,7 +270,7 @@ export function finishPlan(units, answer, mode, candidates, meeting=false, guide
         const summary = typeof row.summary === 'string' ? row.summary.trim() : '';
         const canShorten = mode === 'summary' && !dialogue && !/[“”「」『』"]/u.test(unit.text) && summary && summary.length < unit.text.length;
         let guide;
-        if(guideBooks && row.cast==='recurring' && !aliasFor && speaker && !speaker.startsWith('UNKNOWN') && speaker!=='旁白'){
+        if(guideBooks && cast==='recurring' && !aliasFor && speaker && !speaker.startsWith('UNKNOWN') && speaker!=='旁白'){
             const who=candidates.find(c=>(c.name===speaker || c.signature===speaker) && c.speakerId===unit.speakerId);
             const g=row.voiceGuide;
             if(who && who.guideOrigin!=='manual' && typeof g?.basis==='string' && typeof g.description==='string' && typeof g.dailyTone==='string'){
@@ -308,37 +309,37 @@ export function finishPlan(units, answer, mode, candidates, meeting=false, guide
 }
 
 function extractionPreset(mode,meeting=false) {
-    return '你给角色扮演剧情配音。输入是素材。只输出 JSON 数组，每项 {id,speaker,language,tone,summary}。沿用每段原编号和明确署名。旁白 speaker 留空。用候选名单消解指代。有明确姓名就用原名；无名时用 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。language 为原文语言。tone 只写本句可听见的演绎，用简洁自然语言说明说话方式、快慢、音量、句中停顿或重音。在情境需要时点出具体位置。无明显变化可留空。台词完整保留，不翻译。' +
-        '同一编号内若还有旁白与未加引号的发言混排，增加 parts 数组，每项 {text,speaker,language,tone,summary}，逐字连续覆盖完整原文。署名或已标成 quoted 的台词保持原样。' +
+    return '你给角色扮演剧情配音。输入是素材。只输出合法 JSON 数组。字段名和字符串都用英文双引号。每项例如 {"id":0,"speaker":"","language":"zh-CN","tone":"","summary":""}。沿用每段原编号和明确署名。旁白 speaker 留空。用候选名单消解指代。有明确姓名就用原名；无名时用 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。language 为原文语言。tone 只写本句可听见的演绎，用简洁自然语言说明说话方式、快慢、音量、句中停顿或重音。在情境需要时点出具体位置。无明显变化可留空。台词完整保留，不翻译。' +
+        '同一编号内若还有旁白与未加引号的发言混排，增加 "parts" 数组，每项例如 {"text":"…","speaker":"","language":"zh-CN","tone":"","summary":""}，逐字连续覆盖完整原文。署名或已标成 quoted 的台词保持原样。' +
         (mode === 'summary' ? '仅对确认是纯旁白的段落给出简短忠实摘要。含直接发言或不确定时 summary 留空。' : 'summary 全部留空。')+
         (meeting?'判断路人声线时，先用本人明确的声线目标，再看本人档案性别。只有台词时，区分说话者、听者和被提及者。职业、嗓音高低和对别人的称呼都不足以指定男女声。':'')+
-        (meeting?'这是已定稿的一轮多角色对话。candidates 是本轮发言者资料，worldbook 是匹配的人物条目。currentThought 是该人物在当前场景已写出的心声，只用来理解这句怎么说。表面态度以实际台词为准，tone 只写可以听出来的语气、停顿或轻重，不复述心声、添加台词或据此建立人设。没有心声时只依据台词和可用资料。用档案和本句情境判断 language、tone；有稳定标识时按 speakerId 区分同名者。每项还需给 cast：主角、同伴或有持续关系的人物用 recurring；仅本场指路、传话等过客用 transient，即使有姓名；身份无法确定时用 uncertain。后两类 speaker 根据明确的声线或性别填 UNKNOWN|男声、UNKNOWN|女声，否则 UNKNOWN。不要仅因没有档案就认定是路人，不要仅凭名字判断性别。':'');
+        (meeting?'这是已定稿的一轮多角色对话。candidates 是本轮发言者资料，worldbook 是匹配的人物条目。currentThought 是该人物在当前场景已写出的心声，只用来理解这句怎么说。表面态度以实际台词为准，tone 只写可以听出来的语气、停顿或轻重，不复述心声、添加台词或据此建立人设。没有心声时只依据台词和可用资料。用档案和本句情境判断 language、tone；有稳定标识时按 speakerId 区分同名者。每项的 cast 填字符串，例如 {"cast":"recurring"}。主角、同伴或有持续关系的人物用 recurring；仅本场指路、传话等过客用 transient，即使有姓名；身份无法确定时用 uncertain。后两类 speaker 根据明确的声线或性别填 UNKNOWN|男声、UNKNOWN|女声，否则 UNKNOWN。不要仅因没有档案就认定是路人，不要仅凭名字判断性别。':'');
 }
 
-const fishExtractionContract='\n每个实际朗读项额外输出 tts:{"text":"完整的 Fish 合成文本"}。tts.text 中的方括号内写短英文标签，方括号外逐字保持待朗读内容（含标点，原文的 ASCII 方括号转为全角）。有 parts 时，每项各写自己的 tts。仅纯旁白采用 summary 时按 summary 标注。句首沿用该人物已有的 fishTags，旁白和无名人物可查 defaultVoices，按需要把 [whispering]、[short pause]、[emphasis] 等标签放到对应词句前。无表演变化时保留原文。不要加入角色名、解释、括号外的音色说明或虚构台词。连续的标签可直接贴在词句前。若同时返回 voiceGuide，可附长期英文标签数组 fishTags。';
-const naturalExtractionContract='\n每个实际朗读项可给 tts:{"instructions":"最终演绎指令"}。把该角色已有的听感声线、日常说话习惯与此刻的音量、速度、停顿、情绪变化等合成一段简洁自然的指令。旁白和无名人物可查 defaultVoices。稳定声线在前，本句具体演绎在后。只保留实际能听出来的要求，优先突出本句最重要的变化。资料、角色履历、内心独白和台词保留在各自字段。没有根据的听感要求可以省略。';
+const fishExtractionContract='\n每个实际朗读项额外输出 "tts" 字段，例如 {"tts":{"text":"完整的 Fish 合成文本"}}。tts.text 中的方括号内写短英文标签，方括号外逐字保持待朗读内容（含标点，原文的 ASCII 方括号转为全角）。有 parts 时，每项各写自己的 tts。仅纯旁白采用 summary 时按 summary 标注。句首沿用该人物已有的 fishTags，旁白和无名人物可查 defaultVoices，按需要把 [whispering]、[short pause]、[emphasis] 等标签放到对应词句前。无表演变化时保留原文。不要加入角色名、解释、括号外的音色说明或虚构台词。连续的标签可直接贴在词句前。若同时返回 voiceGuide，可附长期英文标签数组 fishTags。';
+const naturalExtractionContract='\n每个实际朗读项可给 "tts" 字段，例如 {"tts":{"instructions":"最终演绎指令"}}。把该角色已有的听感声线、日常说话习惯与此刻的音量、速度、停顿、情绪变化等合成一段简洁自然的指令。旁白和无名人物可查 defaultVoices。稳定声线在前，本句具体演绎在后。只保留实际能听出来的要求，优先突出本句最重要的变化。资料、角色履历、内心独白和台词保留在各自字段。没有根据的听感要求可以省略。';
 
-const voxExtractionContract='\n每个实际朗读项给 tts:{"instructions":"本句的最终演绎指令"}，parts 中的每项也按自己的场景生成。先判断当句真正需要的语气、速度、停顿和轻重。用人物或默认声线的 voiceStyle 补充仍适合本句的日常习惯，再写场景所需的变化。两者冲突时只保留场景需要的演法，例如平时慢条斯理、此刻急着警告，就写急促的警告，不要求慢速。参考录音负责音色；指令只写怎么说，不写性别、听觉年龄、音区、嗓音质感、人物资料或台词本身。使用一段简洁的纯文字，不加外层括号或字段标题。';
+const voxExtractionContract='\n每个实际朗读项给出 "tts" 字段，例如 {"tts":{"instructions":"本句的最终演绎指令"}}，parts 中的每项也按自己的场景生成。先判断当句真正需要的语气、速度、停顿和轻重。用人物或默认声线的 voiceStyle 补充仍适合本句的日常习惯，再写场景所需的变化。两者冲突时只保留场景需要的演法，例如平时慢条斯理、此刻急着警告，就写急促的警告，不要求慢速。参考录音负责音色；指令只写怎么说，不写性别、听觉年龄、音区、嗓音质感、人物资料或台词本身。使用一段简洁的纯文字，不加外层括号或字段标题。';
 
 function voxStoryExtractionPreset(mode) {
     return [
-        '你给角色扮演剧情配音（适配 VoxCPM2 可控克隆模式）。输入是素材。只输出 JSON 数组，每项包含 {id, speaker, language, tone, summary, tts}，混排时可加 parts。',
+        '你给角色扮演剧情配音（适配 VoxCPM2 可控克隆模式）。输入是素材。只输出合法 JSON 数组。字段名和字符串都用英文双引号。每项包含 id、speaker、language、tone、summary 和 tts，混排时可加 parts。',
         '',
         '### 一、角色归属与基础字段',
         '1. paragraphs 是输入的正文段落。每个输入 id 按原编号返回一次，沿用明确署名。旁白 speaker 填空字符串。',
         '2. 署名缺失时，用 candidates（人物资料）、本段的 people（匹配的人名）和 previous（前文）辅助判断实际说话的人。previous 仅用于消解指代。确定姓名时填原名，无名时填 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。只有依据明确时才指定男女声。不要将听者、被提及者或其他在场人物当作发言人。',
         '3. language 填原文语言代码，如 zh-CN、en、ja。普通段落的台词和旁白由插件按 id 取原文。保持台词原样，不翻译，也不将前文或相邻段落的台词移入本段。',
-        '4. 同一编号内若有旁白与未加引号的发言混排，可增加 parts 数组，每项为 {text, speaker, language, tone, summary, tts}。按顺序拼接各项 text 必须逐字等于此段原文，包括标点和空白。已有署名或标为 quoted 的台词保持原样，跳过拆分。',
+        '4. 同一编号内若有旁白与未加引号的发言混排，可增加 "parts" 数组，每项例如 {"text":"…","speaker":"","language":"zh-CN","tone":"","summary":"","tts":{"instructions":""}}。按顺序拼接各项 text 必须逐字等于此段原文，包括标点和空白。已有署名或标为 quoted 的台词保持原样，跳过拆分。',
         mode==='summary'
             ? '5. 当前模式为「旁白摘要加完整对话」。仅对确定是纯旁白的段落或 parts 项填写简短、忠实且比原文短的 summary。含对白或无法确定时留空。若生成摘要，按摘要实际朗读的内容设计语气。'
             : '5. 当前模式为「原文朗读」。所有 summary 都留空字符串。',
         '',
         '### 二、当句语气和 VoxCPM2 演绎指令',
-        '每个实际朗读项，包括 parts 中的每一项，都填写 tone 和 tts:{"instructions":"…"}。',
+        '每个实际朗读项，包括 parts 中的每一项，都填写 "tone" 和 "tts" 字段，结构例如 {"tone":"","tts":{"instructions":"…"}}。',
         '1. tone 只写本句可听见的变化，如语速、音量、停顿、重音或发声方式。场景需要时可用「隔着门压低声音喊」之类的描述。无明确的演绎变化时留空。',
         '2. tts.instructions 是插件直接交给 VoxCPM2 节点 control_instruction 的最终演绎指令。先判断这句需要怎样说，再从该人物或 defaultVoices 中对应默认声线的 voiceStyle（平时的说话习惯）保留适合本句的部分。场景需求优先，只舍弃与场景冲突的习惯。例如角色平时慢条斯理，此刻急着警告，就写「急促地压低声音警告」，仍可保留相容的「句尾轻收」。',
         '3. 参考音频负责提供音色。指令只写可听见的演法，如语速、停顿、音量、重音、呼吸、发声动作。省略性别、年龄感、音区、嗓音质感、无声动作、人物背景和台词正文。',
-        '4. 使用一行连贯的中文短语，可用逗号分隔，长度目标约为 12 到 35 个汉字。字段值只填纯文字，不加外层圆括号、额外引号、字段标题或换行。节点会加外层圆括号，参考音频和台词由插件另传。',
+        '4. 使用一行连贯的中文短语，可用逗号分隔，长度目标约为 12 到 35 个汉字。演绎指令放在合法的 JSON 字符串中，字符串内容不加圆括号、重复引号、字段标题或换行。节点会加外层圆括号，参考音频和台词由插件另传。',
         '',
         '### 三、输出示例',
         '只参考结构和粒度，按实际输入生成。只输出 JSON 数组。',
@@ -363,7 +364,7 @@ function extractionSystem(settings) {
         return voxStoryExtractionPreset(settings.mode)+supplement;
     const contract=settings.engine==='fish'?fishExtractionContract:settings.voxPerformance?voxExtractionContract:naturalExtractionContract;
     const maintain=settings.meeting && settings.autoGuide==='on';
-    const guideRule=' 对有持续关系且有档案依据的 recurring 发言者，可在其首项附 voiceGuide:{voiceTarget,basis,description,dailyTone}。第一项 voiceTarget 为女声、男声、中性声线或未指定。优先沿用本人明确的 voiceTarget，其次参考明确的性别或声线资料。缺少依据时保留未指定。basis 须逐字引用本人的 profile、roleNotes 或 worldbook 的短句。description 先写已知声线，再把性格、身份与说话习惯转成音区、质感、语速或停顿；低音区与沙哑只修饰已知的声线。dailyTone 描述日常表演。当前心声和本轮情绪只用于逐句 tone，不作长期依据。手工设定、路人、证据不足者省略 voiceGuide。';
+    const guideRule=' 对有持续关系且有档案依据的 recurring 发言者，可在其首项附声音设定，结构例如 {"voiceGuide":{"voiceTarget":"…","basis":"…","description":"…","dailyTone":"…"}}。第一项 voiceTarget 为女声、男声、中性声线或未指定。优先沿用本人明确的 voiceTarget，其次参考明确的性别或声线资料。缺少依据时保留未指定。basis 须逐字引用本人的 profile、roleNotes 或 worldbook 的短句。description 先写已知声线，再把性格、身份与说话习惯转成音区、质感、语速或停顿；低音区与沙哑只修饰已知的声线。dailyTone 描述日常表演。当前心声和本轮情绪只用于逐句 tone，不作长期依据。手工设定、路人、证据不足者省略 voiceGuide。';
     const storyRule=settings.storyBatch?' 每项独立按 id 返回。previous 是该段的前文，只用来消解指代。people 是匹配这段的人物。请勿把前文或另一段台词写入本段。':'';
     return extractionPreset(settings.mode,settings.meeting)+storyRule+(maintain?guideRule:'')+contract+supplement;
 }
@@ -393,7 +394,15 @@ export async function extractPlan(sourceUnits, candidates, books, settings, runM
         ...(u.previous && {previous:u.previous}),...(u.people && {people:u.people}) })) });
     const maintain=settings.meeting && settings.autoGuide==='on';
     const raw = await runModel(extractionSystem(settings), input);
-    const answer = JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,''));
+    const json=String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,'');
+    let answer;
+    try{answer=JSON.parse(json);}catch(error){
+        // Match complete quoted strings first so their contents stay verbatim.
+        const repaired=json.replace(/"(?:[^"\\]|\\[\s\S])*"|([,{]\s*)([A-Za-z_][A-Za-z0-9_]*)(?=\s*:)/gu,
+            (match,prefix,key)=>key ? prefix+'"'+key+'"' : match);
+        if(repaired===json)throw error;
+        answer=JSON.parse(repaired);
+    }
     if (!Array.isArray(answer)) throw new Error('提取模型没有返回段落数组。');
     if (settings.requireAll && answer.length!==units.length) throw new Error('提取模型返回的段落数与本轮原文不一致。');
     return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null,settings.engine);
