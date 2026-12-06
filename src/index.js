@@ -1,5 +1,5 @@
 import { createDiagnosticJournal, useDiagnostics, diagnosticEvent, diagnosticError, traceDiagnostic, diagnosticArchive } from './diagnostics.js';
-import { normalizedName, exportProfileSettings, readProfileSettings, applyProfileSettings } from './profile-transfer.js';
+import { normalizedName, roleVoice, saveRoleVoice, exportProfileSettings, readProfileSettings, applyProfileSettings } from './profile-transfer.js';
 
 const ID = 'aistudio-tts-base';
 const defaults = {
@@ -97,11 +97,11 @@ function speakerPreset(name = '') {
 
 function resolveVoicePreset(settings, preset, config = settings.reader?.services?.[voiceService(settings)]) {
     const saved = settings.voicePresets?.[preset.id];
-    const binding = saved?.bindings?.[voiceService(settings)];
+    const savedVoice = roleVoice(saved);
     const factory = preset.id === 'narrator' ? builtInNarrator : undefined;
     const configuredVoice = config?.[preset.id];
     const voiceGuide = saved?.voiceGuide ?? factory?.voiceGuide;
-    const reference = !binding && !configuredVoice && factory?.reference && acceptsVoiceReference(settings, config || {})
+    const reference = !savedVoice.referenceAudio && !savedVoice.voice && !configuredVoice && factory?.reference && acceptsVoiceReference(settings, config || {})
         ? {...factory.reference, builtInReference:true}
         : undefined;
     let factoryVoice = settings.voice;
@@ -122,24 +122,24 @@ function resolveVoicePreset(settings, preset, config = settings.reader?.services
         roleNotes: saved?.roleNotes || '',
         ...(voiceGuide && {voiceGuide}),
         language: saved?.language ?? factory?.language ?? '',
-        voice: configuredVoice || factoryVoice,
+        ...savedVoice,
+        voice: savedVoice.voice || configuredVoice || factoryVoice,
         ...reference,
-        ...binding,
     };
 }
 
 function saveVoicePreset(context, preset, profile,guideOnly=false) {
     const settings = readSettings(context);
-    const key = voiceService(settings);
     const saved = settings.voicePresets?.[preset.id];
-    const binding = profile.bindings?.[key] ?? { voice:profile.voice };
-    writeSettings(context, { voicePresets: { ...settings.voicePresets, [preset.id]: {
+    const updated={
+        ...saved,
         instructions: profile.instructions, language: profile.language ?? saved?.language ?? '',voiceTarget:profile.voiceTarget ?? saved?.voiceTarget ?? '',
         personalityOverride: profile.personalityOverride ?? saved?.personalityOverride ?? '',
         roleNotes: profile.roleNotes ?? saved?.roleNotes ?? '',
         ...(profile.voiceGuide && {voiceGuide:profile.voiceGuide}),
-        bindings: guideOnly?{...saved?.bindings}:{ ...saved?.bindings, [key]: { ...saved?.bindings?.[key], ...binding } },
-    } } });
+    };
+    writeSettings(context,{voicePresets:{...settings.voicePresets,
+        [preset.id]:guideOnly?updated:saveRoleVoice(updated,roleVoice(profile))}});
 }
 
 export function findProfile(profiles, name) {
@@ -253,13 +253,17 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<details><summary>角色音色</summary>'
     + '<p class="aistudio-reading-hint">角色档案可以先保存，专属音色稍后再设。选中角色，填音色或选参考录音，再点「保存角色音色」。</p>'
     + '<label>编辑角色<select class="text_pole" data-field="edit"></select></label>'
+    + '<button type="button" class="menu_button" data-field="deleteProfile" disabled>删除所选角色设定</button>'
+    + '<div data-field="deleteProfilePrompt" hidden><p data-field="deleteProfileQuestion"></p>'
+    + '<button type="button" class="menu_button" data-field="confirmDeleteProfile">确认删除</button> '
+    + '<button type="button" class="menu_button" data-field="cancelDeleteProfile">取消</button></div>'
+    + '<p role="status" data-field="deleteProfileStatus"></p>'
     + '<details><summary>导入与导出人物设定</summary>'
-    + '<p>请保留完整 ZIP 备份。打开可查看人物设定 JSON，并在 audio 文件夹试听已保存的参考录音。备份包含绑定的服务地址和模型名。</p>'
+    + '<p>请保留完整 ZIP 备份。打开可查看人物设定 JSON，并在 audio 文件夹试听已保存的参考录音。人物设定和参考录音随角色保存。</p>'
     + '<div class="aistudio-tts-actions"><button type="button" class="menu_button" data-field="exportProfile">导出选中人物</button>'
     + '<button type="button" class="menu_button" data-field="exportProfiles">导出当前卡全部人物</button></div>'
     + '<label>选择人物备份 ZIP<input class="text_pole" type="file" accept=".zip,application/zip" data-field="profileFile"></label>'
     + '<label><input type="checkbox" data-field="overwriteProfiles"> 用文件里的设定替换同名人物和同一内置音色</label>'
-    + '<label><input type="checkbox" data-field="mapProfileVoice"> 将导出时使用的音色绑定补到当前 TTS 服务</label>'
     + '<p>默认跳过同名人物。换了服务地址或模型名时，可以勾选补绑定，之后用「试听当前音色」验证。</p>'
     + '<button type="button" class="menu_button" data-field="importProfiles">导入人物设定</button>'
     + '<p role="status" data-field="profileTransferStatus"></p><a data-field="profileDownload" hidden>保存人物设定文件</a></details>'
@@ -415,13 +419,22 @@ function mount(container, getContext, startStory, version) {
         return profile ? 'actor:' + profile.name : '';
     }
 
+    let pendingDeletion;
+    function closeDeletePrompt() {
+        pendingDeletion = undefined;
+        ui.deleteProfilePrompt.hidden = true;
+    }
+
     ui.edit.onchange = () => {
+        closeDeletePrompt();
+        ui.deleteProfileStatus.textContent = '';
         if (ui.playback.parentElement === ui.samplePlayback) {
             stopPreview();
             clearAudio();
             ui.stop.disabled = true;
         }
         const selected = selectedProfile(settings(), ui.edit.value);
+        ui.deleteProfile.disabled = !ui.edit.value.startsWith('actor:') || !selected || Boolean(selected.presetId);
         ui.name.disabled = ui.aliases.disabled = Boolean(selected?.presetId);
         ui.name.value = selected?.name ?? '';
         ui.aliases.value = selected?.aliases?.join('、') ?? '';
@@ -462,7 +475,7 @@ function mount(container, getContext, startStory, version) {
         try { if (story?.saveProfile) profile = await story.saveProfile(profile, previous, designed); }
         catch (err) { return say(err.message); }
         if (scope !== profileScope(getContext())) return say('当前角色卡已切换，请重新选择角色。');
-        if (voiceService(current) !== voiceService(settings()) || option !== ui.edit.value) return say('当前选择已切换，请重新保存。');
+        if (option !== ui.edit.value) return say('当前选择已切换，请重新保存。');
         if (designed?.isCurrent && !designed.isCurrent()) return say('声音设计或角色已变化，请重新试听后保存。');
         if (preset) {
             saveVoicePreset(getContext(), preset, profile,designed?.guideOnly);
@@ -481,6 +494,35 @@ function mount(container, getContext, startStory, version) {
         return true;
     }
     ui.saveProfile.onclick = () => saveEditedProfile();
+    ui.deleteProfile.onclick = () => {
+        const option = ui.edit.value;
+        if (!option.startsWith('actor:')) return;
+        const context = getContext();
+        const profile = selectedProfile(readSettings(context), option);
+        if (!profile || profile.presetId) return;
+        pendingDeletion = {profile, scope: profileScope(context)};
+        ui.deleteProfileStatus.textContent = '';
+        ui.deleteProfileQuestion.textContent = '删除「' + profile.name + '」在插件里的角色设定和参考录音？';
+        ui.deleteProfilePrompt.hidden = false;
+    };
+    ui.cancelDeleteProfile.onclick = closeDeletePrompt;
+    ui.confirmDeleteProfile.onclick = () => {
+        if (!pendingDeletion) return;
+        const {profile, scope} = pendingDeletion;
+        closeDeletePrompt();
+        const context = getContext();
+        const current = readSettings(context);
+        if (scope !== profileScope(context) || !current.profiles.includes(profile)) {
+            ui.deleteProfileStatus.textContent = '角色设定已变化，请重新选择。';
+            return;
+        }
+        story?.stop();
+        stopPreview();
+        writeSettings(context, {profiles: current.profiles.filter(p => p !== profile)});
+        refreshProfiles(true);
+        ui.edit.focus();
+        ui.deleteProfileStatus.textContent = '已删除「' + profile.name + '」的插件角色设定。';
+    };
 
     function downloadProfiles(all) {
         const current=settings(), preset=selectedPreset(ui.edit.value), selected=selectedProfile(current,ui.edit.value);
@@ -493,7 +535,7 @@ function mount(container, getContext, startStory, version) {
             return;
         }
         try{
-            const blob=exportProfileSettings(profiles,presets,voiceService(current));
+            const blob=exportProfileSettings(profiles,presets);
             if(profileDownloadUrl)URL.revokeObjectURL(profileDownloadUrl);
             profileDownloadUrl=URL.createObjectURL(blob);
             const name=all?'全部人物':selected.name.replace(/[\\/:*?"<>|\u0000-\u001F]/gu,'_').slice(0,60);
@@ -509,17 +551,17 @@ function mount(container, getContext, startStory, version) {
     ui.importProfiles.onclick=async()=>{
         const file=ui.profileFile.files?.[0], status=ui.profileTransferStatus;
         if(!file){status.textContent='请先选择人物备份 ZIP。';return;}
-        const scope=profileScope(getContext()), currentService=voiceService(settings());
-        const overwrite=ui.overwriteProfiles.checked, remap=ui.mapProfileVoice.checked;
+        const scope=profileScope(getContext());
+        const overwrite=ui.overwriteProfiles.checked;
         ui.importProfiles.disabled=ui.profileFile.disabled=true;
         try{
             const payload=await readProfileSettings(file);
             if(!panel.isConnected)return;
             const context=getContext(), current=readSettings(context);
-            if(scope!==profileScope(context) || (remap && currentService!==voiceService(current)))
-                throw new Error('导入期间切换了角色卡或服务。请在目标位置重试。');
-            const result=applyProfileSettings(payload,current,{scope,service:currentService,overwrite,remap});
-            if(result.imported.length || result.presetCount){
+            if(scope!==profileScope(context))
+                throw new Error('导入期间切换了角色卡。请在目标角色卡重试。');
+            const result=applyProfileSettings(payload,current,{scope,overwrite});
+            if(result.imported.length || result.presetCount || result.restoredReferences){
                 story?.stop();
                 stopPreview();
                 writeSettings(context,{profiles:result.profiles,voicePresets:result.voicePresets});
@@ -531,7 +573,7 @@ function mount(container, getContext, startStory, version) {
             }
             status.textContent='已导入 '+result.imported.length+' 位人物、'+result.presetCount+' 套内置设定。'+
                 (result.skipped?' 跳过 '+result.skipped+' 项同名或别名／人物标识冲突的设定。':'')+
-                (remap?' 已为当前服务补齐 '+result.mapped+' 项音色绑定。':'');
+                (result.restoredReferences?' 已补回 '+result.restoredReferences+' 段角色参考录音。':'');
         }catch(error){status.textContent=error.message;}
         finally{ui.importProfiles.disabled=ui.profileFile.disabled=false;}
     };

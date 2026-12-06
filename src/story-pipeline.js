@@ -42,8 +42,10 @@ function* storyTextBatches(paragraphs,limit) {
 
 async function loadReadingPlan(source,runtime,signal) {
     const {library,settings,cfg,getContext,secret,rememberPeople}=runtime;
-    const paragraphs=runtime.paragraphs || await storyParagraphs(source,cfg);
-    const units=paragraphs.flatMap(p=>p.units);
+    const allParagraphs=runtime.paragraphs || await storyParagraphs(source,cfg);
+    const paragraphs=allParagraphs.filter(p=>!runtime.recorded?.has(p.anchor));
+    if(!paragraphs.length)return [];
+    const units=allParagraphs.flatMap(p=>p.units);
     const records=await Promise.all(paragraphs.map(p=>library.record(p.key)));
     signal.throwIfAborted();
     let ctx,offline;
@@ -56,12 +58,12 @@ async function loadReadingPlan(source,runtime,signal) {
         signal.throwIfAborted();
         result[p.anchor]=rows.map(row=>({...row,anchor:p.anchor}));
     }
-    for(const p of paragraphs){
+    for(const [index,p] of paragraphs.entries()){
         const material=[p.name,p.text,p.previous].join(' ');
         p.people=candidates.filter(c=>[c.name,...(c.aliases||[])].some(n=>n && material.includes(n)));
         p.books=books.filter(b=>explicitBooks.has(b.name) || p.people.some(c=>b.name.includes(c.name)));
         p.fingerprint=await readingHash([p.people,p.books]);
-        const cached=records[p.anchor];
+        const cached=records[index];
         if(cached?.rows?.length && (offline || cached.fingerprint===p.fingerprint)){
             publish(p,cached.rows);
             hits.push(p);
@@ -249,7 +251,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         }};
     }
     let oldRecording;
-    async function stored(p){
+    async function readRecording(p){
         let record=await library.record(p.recordingKey);
         if(!record && legacyRecording){
             oldRecording??=legacyRecording();
@@ -260,13 +262,44 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 if(chunks.length)record={chunks,hashes};
             }
         }
-        if(!record?.chunks?.length)throw new Error('第 '+(p.anchor+1)+' 段没有已保存录音，可点「朗读本楼」补生成。');
+        return record;
+    }
+    function recordingTrack(p,record,repair=false){
+        const chunks=record.chunks.map(row=>({...row,anchor:p.anchor}));
+        let queue;
         mark(p.anchor,record.chunks.every((_,i)=>record.hashes[i])?'已存录音':'录音待补齐');
-        return {chunks:record.chunks.map(row=>({...row,anchor:p.anchor})),async get(i){
+        return {chunks,async get(i){
             const clip=record.hashes[i] && await library.clip(record.hashes[i]);
-            if(!clip)throw new Error('这段录音已被清理，可点「朗读本楼」补生成。');
-            return clip;
-        },release(){}};
+            if(clip)return clip;
+            if(!repair)throw new Error('这段录音已被清理，可点「朗读本楼」补生成。');
+            queue??=audioQueue(runtime);
+            const restored=await queue.get(i,chunks[i]);
+            record.hashes[i]=queue.hash(i);
+            await library.saveRecord(p.recordingKey,record);
+            return restored;
+        },release(i){queue?.release(i);}};
+    }
+    async function stored(p){
+        const record=await readRecording(p);
+        if(!record?.chunks?.length)throw new Error('第 '+(p.anchor+1)+' 段没有已保存录音，可点「朗读本楼」补生成。');
+        return recordingTrack(p,record);
+    }
+    async function reuseRecordings(){
+        const queue=audioQueue(runtime),recorded=new Set();
+        await Promise.all(paragraphs.map(async p=>{
+            let record;
+            try{
+                record=await readRecording(p);
+                if(!record?.chunks?.length)return;
+                const exact=await Promise.all(record.chunks.map(async(row,i)=>
+                    record.hashes?.[i]===await queue.identify(row)));
+                if(!exact.every(Boolean))return;
+            }catch{ return; }
+            signal.throwIfAborted();
+            slots[p.anchor].resolve(recordingTrack(p,record,true));
+            recorded.add(p.anchor);
+        }));
+        return recorded;
     }
     function group(anchor){
         const slot=slots[anchor];
@@ -298,14 +331,14 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
             slot.resolve(track(p,slot));
         }
     }
-    const complete=archived?Promise.resolve():loadReadingPlan(source,{...runtime,paragraphs,startAnchor,onBatch(pages,result){
+    const complete=archived?Promise.resolve():reuseRecordings().then(recorded=>loadReadingPlan(source,{...runtime,paragraphs,recorded,startAnchor,onBatch(pages,result){
         for(const {anchor} of pages)mark(anchor,'已提取');
         const ordered=pages.filter(p=>p.anchor>=startAnchor).concat(pages.filter(p=>p.anchor<startAnchor));
         // Stage batches in order. Neither extraction nor playback drives the TTS queue.
         prepareAudio=prepareAudio.then(()=>stageAudio(ordered,result)).catch(error=>{
             for(const {anchor} of pages){slots[anchor].reject(error);mark(anchor,'合成未完成');}
         });
-    }},signal).then(()=>prepareAudio);
+    }},signal)).then(()=>prepareAudio);
     complete.catch(error=>{slots.forEach((slot,i)=>{
         if(!slot.state){mark(i,'提取未完成');slot.reject(error);}
     });});

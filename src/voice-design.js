@@ -61,14 +61,13 @@ function voiceDesignDirection(character,description,dailyTone,presetId) {
 }
 
 function attachVoiceDesign(panel, {settings, config, getContext, key, saveEditedProfile, stopAudio, draftGuide, character}) {
-    const missingTarget='请先在「设计目标声线」选择女声、男声或中性声线。';
     const field = name => panel.querySelector('[data-field="'+name+'"]');
     const editor = field('edit'), name = field('name'), text = field('sampleText'), daily=field('instructions');
     const doc = panel.ownerDocument;
     const section = doc.createElement('fieldset');
     section.innerHTML = '<legend>设计角色声音</legend><p data-design="help"></p>'
         + '<label>长期配音依据<textarea data-design="basis" rows="2" maxlength="1200" class="text_pole" placeholder="例如：常年行医，习惯低声解释。可写自己的要求或人物档案摘录。"></textarea></label>'
-        + '<p class="aistudio-reading-hint">供文本 LLM 起草声线与日常语气，随角色设定保存。选「自动」时，插件会沿用明确的角色性别或内置声线；资料里没有明确声线时，交给 LLM 建议。生成样音前可以修改建议声线。</p>'
+        + '<p class="aistudio-reading-hint">配音依据供文本 LLM 起草，并随角色保存。「自动」可以起草，也可以直接生成样音。已有明确声线时会沿用，也可以直接用手写的声音描述来试听。</p>'
         + '<details><summary>查看文本 LLM 的资料和默认预设</summary><button data-design="inspect" type="button" class="menu_button">预览本角色的 LLM 资料</button><pre data-design="material" style="white-space:pre-wrap"></pre><pre data-design="preset" style="white-space:pre-wrap"></pre></details>'
         + '<button type="button" class="menu_button" data-design="draft">请文本 LLM 起草声线与日常语气</button>'
         + '<label>声音描述<textarea data-design="description" rows="2" class="text_pole" placeholder="例如：年轻女药师，声音清亮偏低，咬字轻柔从容"></textarea></label>'
@@ -104,7 +103,7 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         refreshDirection();
     }
     function editProfile(profile) {
-        const binding = bindVoice(profile,settings());
+        const binding = bindVoice(profile);
         presetId=profile?.presetId || '';
         ui.basis.value=profile?.voiceGuide?.basis||'';
         ui.description.value = profile?.voiceGuide?.description ?? binding?.designDescription ?? '';
@@ -146,7 +145,6 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         clear();
         const current = settings(), recipe = template(), description = ui.description.value.trim(), line = text.value.trim();
         if (!recipe) return;
-        if (!designVoiceTarget(character.characterDraft(),presetId)) {ui.status.textContent=missingTarget;return;}
         if (!name.value.trim() || !line) {
             ui.status.textContent = '请先填写角色名和试听台词。';
             return;

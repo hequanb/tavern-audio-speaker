@@ -509,7 +509,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
     return {stop,...profileFields,guide:design.guide,editProfile(p){profileFields.editProfile(p);design.editProfile(p);},
         builtinWorkflowSettings:connection=>builtinWorkflowSettings(settings(),connection,workflows),
         diagnosticSettings:()=>({config:configPanel.config(),audioStorage:library.storageKind()}),
-        previewText:raw=>publishedStory(raw).map(p=>p.text).join('\n'),binding:p=>bindVoice(p,settings()),connectionChanged:()=>{configPanel.reload();workflowEditor.reload();},
+        previewText:raw=>publishedStory(raw).map(p=>p.text).join('\n'),binding:bindVoice,connectionChanged:()=>{configPanel.reload();workflowEditor.reload();},
         voiceBindingStatus:profile=>roleVoiceStatus(profile,settings(),configPanel.config()),
         preview:args=>{
             const cfg=configPanel.config();

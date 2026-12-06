@@ -49,9 +49,10 @@ test('saved character reference audio round-trips in a profile ZIP',async()=>{
     const referenceAudio=btoa('RIFF fixture WAVE data');
     const voice={referenceAudio,referenceType:'audio/wav',referenceText:'雨停了。'};
     const service=JSON.stringify(['https://speech.example.test/v1/audio/speech','fixture']);
-    const blob=api.exportProfileSettings([{name:'队长',aliases:[],bindings:{[service]:voice}}],{},service);
+    const blob=api.exportProfileSettings([{name:'队长',aliases:[],bindings:{[service]:voice}}],{});
     const {profiles}=await api.readProfileSettings(blob);
-    assert.equal(profiles[0].bindings[service].referenceAudio,referenceAudio);
+    assert.equal(profiles[0].referenceAudio,referenceAudio);
+    assert.equal(profiles[0].bindings,undefined);
 });
 
 test('editable narrator personality and notes survive save and profile export',async()=>{

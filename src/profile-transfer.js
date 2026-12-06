@@ -5,6 +5,7 @@ const profileFileFormat='tavern-voice-profiles';
 const maxProfileFileBytes=128*1024*1024;
 const profilePresetIds=['narrator','male','female'];
 const profileManifest='人物设定.json';
+const roleReferenceFields=['referenceAudio','referenceType','referenceName','referenceText','designDescription'];
 
 export function normalizedName(value) {
     return String(value ?? '').normalize('NFKC').trim().toLowerCase();
@@ -16,6 +17,32 @@ function isProfileRecord(value) {
 
 function profileText(source,fields) {
     return Object.fromEntries(fields.filter(field=>typeof source?.[field]==='string').map(field=>[field,source[field]]));
+}
+
+export function roleVoice(profile, exportedService) {
+    const bindings=Object.values(profile?.bindings || {});
+    const exported=profile?.bindings?.[exportedService];
+    const recordings=bindings.filter(binding=>binding.referenceAudio);
+    const [first]=recordings;
+    const shared=first && recordings.every(binding=>binding.referenceAudio===first.referenceAudio);
+    const matching=profile?.referenceAudio && recordings.find(binding=>binding.referenceAudio===profile.referenceAudio);
+    const recording=profile?.referenceAudio ? {...matching,...profile} : shared ? first : exported;
+    const voices=[...new Set(bindings.map(binding=>binding.voice).filter(Boolean))];
+    const voice=profile?.voice ?? recording?.voice ?? exported?.voice ?? (voices.length===1 ? voices[0] : '');
+    const voicePath=bindings.find(binding=>voice && voice===binding.voice);
+    return {voice,...profileText(voicePath,['referenceText']),...profileText(profile,['referenceText']),
+        ...(recording?.referenceAudio && profileText(recording,roleReferenceFields))};
+}
+
+export function saveRoleVoice(profile,voice) {
+    const updated={...profile,...voice};
+    if(!voice.referenceAudio || !profile.bindings)return updated;
+    const otherBindings=Object.entries(profile.bindings).filter(([,binding])=>
+        (binding.voice && binding.voice!==voice.voice) ||
+        !roleReferenceFields.every(field=>(binding[field] || '')===(voice[field] || '')));
+    if(otherBindings.length)updated.bindings=Object.fromEntries(otherBindings);
+    else delete updated.bindings;
+    return updated;
 }
 
 function stripFlacMetadata(audio) {
@@ -40,7 +67,7 @@ function stripFlacMetadata(audio) {
 
 function profileVoiceBinding(source) {
     if(!isProfileRecord(source))throw new Error('文件里有无法识别的音色绑定。');
-    const binding=profileText(source,['voice','referenceAudio','referenceType','referenceName','referenceText','designDescription']);
+    const binding=profileText(source,['voice',...roleReferenceFields]);
     const audio=binding.referenceAudio;
     if(audio && (audio.length%4!==0 || /[^A-Za-z0-9+/]/u.test(audio.replace(/={1,2}$/u,''))))
         throw new Error('文件里有损坏的参考音频。');
@@ -74,7 +101,7 @@ function portableProfile(source,preset=false) {
             return [key,profileVoiceBinding(binding)];
         }));
     }
-    if(preset)return profile;
+    if(preset)return {...profile,...profileVoiceBinding(source)};
     const name=typeof source.name==='string'?source.name.trim():'';
     if(!name)throw new Error('文件里有人物缺少角色名。');
     const aliases=Array.isArray(source.aliases)?source.aliases.filter(alias=>typeof alias==='string' && alias.trim()).map(alias=>alias.trim()):[];
@@ -107,8 +134,10 @@ function profileAudioBindings(payload) {
     return [...payload.profiles,...Object.values(payload.presets)].flatMap(profile=>[profile,...Object.values(profile?.bindings || {})]);
 }
 
-export function exportProfileSettings(profiles,presets,activeService) {
-    const payload=profilePayload(profiles,presets,activeService);
+export function exportProfileSettings(profiles,presets) {
+    const portable=profile=>saveRoleVoice(profile,roleVoice(profile));
+    const voices=Object.fromEntries(Object.entries(presets).map(([id,profile])=>[id,portable(profile)]));
+    const payload=profilePayload(profiles.map(portable),voices);
     const audio=[];
     let audioBytes=0;
     for(const binding of profileAudioBindings(payload)){
@@ -153,15 +182,14 @@ export async function readProfileSettings(file) {
     return profilePayload(data.profiles,data.presets,data.activeService);
 }
 
-export function applyProfileSettings(payload,settings,{scope,service,overwrite=false,remap=false}) {
+export function applyProfileSettings(payload,settings,{scope,overwrite=false}) {
     const profiles=[...settings.profiles], presets={...settings.voicePresets};
     const imported=[], usedNames=new Set();
-    let presetCount=0, skipped=0, mapped=0;
-    function mapBinding(profile) {
-        const binding=profile.bindings?.[payload.activeService];
-        if(!remap || !binding || !isVoiceServiceKey(service) || Object.hasOwn(profile.bindings,service))return profile;
-        mapped++;
-        return {...profile,bindings:{...profile.bindings,[service]:binding}};
+    let presetCount=0, skipped=0, restoredReferences=0;
+    function restoreReference(existing,voice) {
+        if(!voice.referenceAudio || roleVoice(existing).referenceAudio)return existing;
+        restoredReferences++;
+        return saveRoleVoice(existing,profileText(voice,roleReferenceFields));
     }
     for(const profile of payload.profiles){
         const name=normalizedName(profile.name);
@@ -171,20 +199,35 @@ export function applyProfileSettings(payload,settings,{scope,service,overwrite=f
             (profile.actorId && p.actorId===profile.actorId) ||
             [p.name,...(p.aliases || [])].some(n=>names.has(normalizedName(n)))
         ));
-        if(usedNames.has(name) || collision || (index>=0 && !overwrite)){
+        if(usedNames.has(name) || collision){
             skipped++;
             continue;
         }
-        const entry={...mapBinding(profile),scope:index>=0?profiles[index].scope:scope};
+        const existing=profiles[index];
+        const voice=roleVoice(profile,payload.activeService);
+        if(existing && !overwrite){
+            const matches=!existing.actorId || !profile.actorId || existing.actorId===profile.actorId;
+            const restored=matches?restoreReference(existing,voice):existing;
+            if(restored===existing)skipped++;
+            else {profiles[index]=restored;usedNames.add(name);}
+            continue;
+        }
+        const entry={...saveRoleVoice(profile,voice),scope:existing ? existing.scope : scope};
         if(index<0)profiles.push(entry);
         else profiles[index]=entry;
         imported.push(entry.name);
         usedNames.add(name);
     }
     for(const [id,profile] of Object.entries(payload.presets)){
-        if(Object.hasOwn(presets,id) && !overwrite){skipped++;continue;}
-        presets[id]=mapBinding(profile);
+        const existing=presets[id],voice=roleVoice(profile,payload.activeService);
+        if(existing && !overwrite){
+            const restored=restoreReference(existing,voice);
+            if(restored===existing)skipped++;
+            else presets[id]=restored;
+            continue;
+        }
+        presets[id]=saveRoleVoice(profile,voice);
         presetCount++;
     }
-    return {profiles,voicePresets:presets,imported,presetCount,skipped,mapped};
+    return {profiles,voicePresets:presets,imported,presetCount,skipped,restoredReferences};
 }

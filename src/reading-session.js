@@ -1,8 +1,6 @@
-function bindVoice(profile, settings) {
-    if (!profile) return null;
-    if (!profile.bindings) return profile.voice || profile.referenceAudio ? profile : null;
-    const binding = profile.bindings[voiceService(settings)];
-    return binding && (binding.voice || binding.referenceAudio) ? { ...profile, ...binding } : null;
+function bindVoice(profile) {
+    const voice=roleVoice(profile);
+    return voice.voice || voice.referenceAudio ? {...profile,...voice} : null;
 }
 
 function acceptsVoiceReference(settings, cfg) {
@@ -22,7 +20,7 @@ function defaultReadingVoice(settings, cfg) {
 }
 
 function dedicatedVoice(profile, settings, cfg) {
-    const binding=bindVoice(profile,settings);
+    const binding=bindVoice(profile);
     return binding && (binding.voice || acceptsVoiceReference(settings,cfg)) ? binding : null;
 }
 
@@ -207,23 +205,22 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
     }
     actorId.placeholder='宿主传入已绑定的标识时，优先按标识选声';
     function showReference(profile,binding,current) {
-        const prefix='当前服务参考录音：';
         const audioName=binding?.referenceName?.trim();
         const path=current.transport==='comfy' && comfyReferencePath(binding?.voice);
         referencePlayback.select(binding,path,current);
         if(binding?.referenceAudio){
             const source=binding.builtInReference?'内置':'已保存';
-            referenceStatus.textContent=prefix+source+(audioName?'「'+audioName+'」':'录音');
+            referenceStatus.textContent='角色参考录音：'+source+(audioName?'「'+audioName+'」':'录音');
         }else if(path){
-            referenceStatus.textContent=prefix+'ComfyUI 文件「'+path+'」';
+            referenceStatus.textContent='当前服务参考录音：ComfyUI 文件「'+path+'」';
         }else{
             const bindings=profile?.bindings || current.voicePresets?.[profile?.presetId]?.bindings || {};
-            const savedElsewhere=Object.values(bindings).some(voice=>voice.referenceAudio);
-            referenceStatus.textContent=prefix+(savedElsewhere?'录音已绑定到其他服务':'尚未绑定');
+            const multiple=Object.values(bindings).some(voice=>voice.referenceAudio);
+            referenceStatus.textContent='角色参考录音：'+(multiple?'有多份旧录音，请选一段保存为角色参考音。':'尚未保存');
         }
     }
-    async function readBinding(voice, previous, current, useDefault=false) {
-        const previousBinding=bindVoice(previous,current);
+    async function readBinding(voice, previous) {
+        const previousBinding=bindVoice(previous);
         const replaceDefault=previousBinding?.builtInReference && voice;
         const existing=replaceDefault ? {} : previousBinding || {};
         const transcript=referenceText.value.trim();
@@ -231,16 +228,7 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
             referenceAudio:existing.referenceAudio,referenceType:existing.referenceType,referenceName:existing.referenceName};
         if(existing.designDescription) binding.designDescription=existing.designDescription;
         const file=reference.files?.[0];
-        if(!voice && !file && !binding.referenceAudio){
-            if(!useDefault || config().allowDefault===false)throw new Error('请填写音色，或选择参考录音。');
-            return defaultReadingVoice(current,config());
-        }
-        if(!binding.voice && !acceptsVoiceReference(current,config())){
-            if(useDefault && !file && config().allowDefault!==false)return defaultReadingVoice(current,config());
-            throw new Error('仅使用参考录音时，请选择本机 VoxCPM2 或包含参考录音变量的合成模板。');
-        }
         if(file){
-            if(isLocalVoxCPM(current) && !config().template && file.size>9*1024*1024) throw new Error('本机 VoxCPM2 请选择 9 MB 以内、最长 30 秒的参考录音。');
             const reader=new FileReader();
             binding.referenceAudio=await new Promise((resolve,reject)=>{
                 reader.onload=()=>resolve(reader.result.split(',')[1]);
@@ -268,7 +256,7 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
             gender.value=profile?.gender || '';
             genderSource=gender.value ? profile.genderSource || 'manual' : '';
             syncDossier();
-            const current=settings(),binding=bindVoice(profile,current);
+            const current=settings(),binding=bindVoice(profile);
             lang.value=profile?.language||'';
             reference.value='';
             pendingReference.textContent='';
@@ -277,18 +265,26 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
             showReference(profile,binding,current);
         },
         async previewProfile(draft,previous,current) {
-            return {...draft,language:lang.value.trim(),...await readBinding(draft.voice,previous,current,true)};
+            const cfg=config();
+            if(isLocalVoxCPM(current) && !cfg.template && reference.files?.[0]?.size>9*1024*1024)
+                throw new Error('本机 VoxCPM2 请选择 9 MB 以内、最长 30 秒的参考录音。');
+            let voice=await readBinding(draft.voice,previous);
+            if(!voice.voice && !(voice.referenceAudio && acceptsVoiceReference(current,cfg))){
+                if(!reference.files?.[0] && cfg.allowDefault!==false)voice=defaultReadingVoice(current,cfg);
+                else throw new Error(voice.referenceAudio?'当前语音服务无法使用参考录音。':'请填写音色，或选择参考录音。');
+            }
+            return {...draft,language:lang.value.trim(),...voice};
         },
         async saveProfile(profile,previous,designed) {
-            const s=settings(), id=voiceService(s);
+            const s=settings();
             const identity=actorId.value.trim();
             if(identity && (identity.length>128 || s.profiles.some(p=>p.name!==previous?.name && p.actorId===identity)))throw new Error('人物标识过长或已绑定到其他角色。');
             const language=lang.value.trim();
             profile={...profile,...await readCharacter()};
-            if(designed?.guideOnly || (!designed && !profile.voice && !reference.files?.[0] && !bindVoice(previous,s)))
+            if(designed?.guideOnly || (!designed && !profile.voice && !reference.files?.[0] && !bindVoice(previous)))
                 return {...profile,actorId:identity,language};
-            const binding=designed ? designed.binding : await readBinding(profile.voice,previous,s);
-            return {...profile,actorId:identity,language,bindings:{...previous?.bindings,[id]:binding}};
+            const binding=designed ? designed.binding : await readBinding(profile.voice,previous);
+            return saveRoleVoice({...profile,actorId:identity,language},binding);
         }
     };
 }
@@ -430,7 +426,7 @@ async function meetingActors(rows, runtime, ctx, floor) {
         const actor={name,...(name!==row.name && {signature:row.name}),...(row.speakerId && {speakerId:row.speakerId})};
         if(local){
             if(local.aliases?.length)actor.aliases=local.aliases;
-            if(bindVoice(local,settings))actor.bound=true;
+            if(bindVoice(local))actor.bound=true;
             if(local.instructions)actor.voiceStyle=local.instructions.slice(0,240);
             if(local.voiceGuide){actor.voiceGuide=local.voiceGuide.description;actor.voiceBasis=local.voiceGuide.basis;actor.guideOrigin=local.voiceGuide.origin;}
             if(local.language)actor.language=local.language;
