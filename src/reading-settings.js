@@ -7,8 +7,9 @@ const readerDefaults = {
 function readerConfig(context,settings=readSettings(context)) {
     const config = settings.reader || {};
     const card = context.characters?.[context.characterId]?.avatar || context.name2 || '';
-    const reading = { ...readerDefaults, ...config.general, ...config.cards?.[card],
-        ...config.services?.[voiceService(settings)] };
+    const service=config.services?.[voiceService(settings)];
+    const reading = { ...readerDefaults, ...config.general, ...config.cards?.[card], ...service,
+        sendVoiceDescription:service?.sendVoiceDescription };
     reading.extractor=reading.extractor==='off' ? 'off' : 'http';
     if(settings.transport==='comfy'){
         if(reading.speechWorkflow)reading.speechWorkflow=withVoxDefaultReference(withFishChineseDefault(reading.speechWorkflow,'speechWorkflow'));

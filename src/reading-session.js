@@ -46,7 +46,8 @@ function voiceFor(segment, settings, cfg) {
         (named?.actorId ? null : named) : named;
     const binding = dedicatedVoice(profile,settings,cfg);
     if (!binding && cfg.allowDefault===false) throw new Error('请给「'+actor+'」'+(segment.speakerId?'（人物标识 '+segment.speakerId+'）':'')+'绑定当前服务的音色，或启用默认声回退。');
-    return binding || {...defaultReadingVoice(settings,cfg),language:profile?.language,instructions:profile?.instructions,voiceGuide:profile?.voiceGuide};
+    return binding || {...defaultReadingVoice(settings,cfg),language:profile?.language,instructions:profile?.instructions,
+        voiceGuide:profile?.voiceGuide,designDescription:profile?.designDescription,voiceTarget:profile?.voiceTarget};
 }
 
 function attachReferencePlayback(doc, before, {key,stopAudio}={}) {
@@ -336,7 +337,17 @@ function joinVoxDirections(first,second) {
 }
 
 function speechDirection(segment,profile,settings,cfg,language) {
-    if(segment.tts?.instructions)return segment.tts.instructions;
+    const instructions=segment.tts?.instructions;
+    if(canSendVoiceDescription(settings,cfg.engine || ttsEngine(settings,cfg))){
+        const voice=String(profile?.voice || settings.voice || '').trim();
+        const dedicatedVoiceId=/^(?:voice|voicekey)_\S+$/u.test(voice);
+        const sendsReference=profile?.referenceAudio && acceptsVoiceReference(settings,cfg);
+        const includeDescription=voiceDescriptionEnabled(settings,cfg) && !dedicatedVoiceId && !sendsReference;
+        if(!instructions)return naturalSpeechDirection(profile,segment.tone,settings.instructions,language,includeDescription);
+        const description=includeDescription ? savedVoiceDescription(profile) : '';
+        return description && !instructions.includes(description) ? '声音描述：'+description+'\n'+instructions : instructions;
+    }
+    if(instructions)return instructions;
     if(!(cfg.voxPerformance ?? usesVoxCPM(settings,cfg)))
         return naturalSpeechDirection(profile,segment.tone,settings.instructions,language);
     const daily=voxDailyTone(profile.instructions || profile.voiceGuide?.dailyTone);

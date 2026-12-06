@@ -21,6 +21,30 @@ test('ordinary chat text keeps narration and explicit speaker labels',()=>{
     assert.deepEqual(pieces,[{name:'',text:'雨停了。'},{name:'队长',text:'跟我来。'}]);
 });
 
+test('connection-specific voice descriptions supplement natural speech without overriding a dedicated voice',()=>{
+    const enabled={transport:'speech',endpoint:'https://one.example/v1/audio/speech',model:'gemini-3.8-flash-tts',voice:'Kore'};
+    const disabled={...enabled,endpoint:'https://two.example/v1/audio/speech'};
+    const services={[api.voiceService(enabled)]:{sendVoiceDescription:true},[api.voiceService(disabled)]:{sendVoiceDescription:false}};
+    const settings={profiles:[],reader:{general:{sendVoiceDescription:true},services}};
+    const role={voice:'Kore',voiceGuide:{description:'成年女声，中低音',dailyTone:'句尾轻收'},referenceAudio:'saved-wav'};
+    const row={text:'等等。',tts:{instructions:'急促地提醒。'}};
+    const render=(connection,segment=row,person=role)=>{
+        const current={...settings,...connection};
+        const config=api.readerConfig({},current);
+        return api.speechInput(segment,person,current,config);
+    };
+    assert.deepEqual(render(enabled),{profile:role,text:row.text,tone:'声音描述：成年女声，中低音\n急促地提醒。',language:''});
+    assert.equal(render(disabled).tone,row.tts.instructions);
+    assert.doesNotMatch(render(disabled,{text:row.text,tone:'急促'}).tone,/中低音/);
+    assert.equal(render(enabled,row,{...role,voice:'voice_custom'}).tone,row.tts.instructions);
+    const duplicate={...row,tts:{instructions:'成年女声，中低音，急促地提醒。'}};
+    assert.equal(render(enabled,duplicate).tone,duplicate.tts.instructions);
+    const hasReference={transport:'speech',template:'{"body":{"ref":"{{voice.referenceAudio}}"}}',
+        engine:'vox',sendVoiceDescription:true};
+    assert.equal(api.speechInput(row,role,enabled,hasReference).tone,row.tts.instructions);
+    assert.equal(render({...enabled,transport:'comfy'}).tone,row.tts.instructions);
+});
+
 test('all extracted paragraphs are synthesized and saved before playback asks for audio', {timeout:5000},async t=>{
     const cfg={...api.readerDefaults,extractor:'off',template:JSON.stringify({body:{input:'{{segment.text}}'}})};
     const clips=new Map(),records=new Map(),saved=new Set(),requests=[];

@@ -87,6 +87,14 @@ function voiceService(settings) {
     return JSON.stringify([settings.endpoint, settings.model]);
 }
 
+function canSendVoiceDescription(settings,engine) {
+    return settings.transport==='speech' && engine!=='fish' && !isLocalVoxCPM(settings);
+}
+
+function voiceDescriptionEnabled(settings,service={}) {
+    return service.sendVoiceDescription ?? !acceptsVoiceReference(settings,service);
+}
+
 function isLocalVoxCPM(settings) {
     if (settings.model?.toLowerCase() !== 'voxcpm2') return false;
     try { return ['localhost', '127.0.0.1'].includes(new URL(settings.endpoint).hostname); }
@@ -180,10 +188,14 @@ export function speechEndpoint(value) {
     return url.href;
 }
 
-export function naturalSpeechDirection(profile, tone, fallback, language='') {
+function savedVoiceDescription(profile) {
+    return String(profile?.voiceGuide?.description || profile?.designDescription || profile?.voiceTarget || '').trim();
+}
+
+export function naturalSpeechDirection(profile, tone, fallback, language='', includeDescription=true) {
     const guide=profile?.voiceGuide;
     const parts=[
-        ['声音描述',guide?.description || profile?.designDescription || profile?.voiceTarget],
+        ['声音描述',includeDescription ? savedVoiceDescription(profile) : ''],
         ['日常语气',profile?.instructions || guide?.dailyTone],
         ['当句演绎',tone],
         ['朗读语言',language],
@@ -314,12 +326,15 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<button type="button" class="menu_button" data-field="useFish">使用本机 Fish S2-Pro FP8 · 8189</button>'
     + '<details><summary>高级 · 提示词引擎</summary><label>引擎类型<select class="text_pole" data-field="ttsScheme"><option value="auto">自动识别</option><option value="vox">自然语言（VoxCPM2 / Gemini / 通用）</option><option value="fish">Fish S2-Pro（标签）</option></select></label><p data-field="engineInfo" role="status"></p></details>'
     + '<p>方案决定使用哪套文本 LLM 提示词。可在「朗读设置 → 文本 LLM 提示词预设」查看或编辑。</p>'
-    + '<label data-field="transportRow">接入方式<select class="text_pole" data-field="transport"><option value="speech">语音 API</option><option value="comfy">ComfyUI 工作流</option></select></label>'
+    + '<label data-field="transportRow">接入方式<select class="text_pole" data-field="transport"><option value="speech">OpenAI 兼容语音 API</option><option value="comfy">ComfyUI 工作流</option></select></label>'
     + '<label>服务地址<input class="text_pole" data-field="endpoint" spellcheck="false"></label>'
     + '<p data-field="endpointHelp"></p>'
     + '<label>模型<input class="text_pole" data-field="model"></label>'
     + '<label>默认音色<input class="text_pole" data-field="defaultVoice"></label>'
     + '<label>默认语气<input class="text_pole" data-field="defaultTone"></label>'
+    + '<div data-field="voiceDescriptionRow" hidden>'
+    + '<label><input type="checkbox" data-field="sendVoiceDescription">无专属音色时，发送角色声音描述</label>'
+    + '<p class="aistudio-reading-hint">只对这条语音连接生效。用通用音色朗读时，角色描述作为演绎指令发送。改完点「保存连接和默认声音」。</p></div>'
     + '<label>代理密钥<input class="text_pole" type="password" data-field="key" autocomplete="off"></label>'
     + '<button type="button" class="menu_button" data-field="saveConnection">保存连接和默认声音</button></details>'
     + '<details><summary>问题反馈与诊断</summary><p>遇到问题后，点一下导出最近 300 条插件事件。包内有请求阶段、耗时、错误类别和配置摘要。密钥、服务地址、正文、人物资料和录音均排除在外。下载后可自行查看、分享。</p>'
@@ -428,7 +443,7 @@ function mount(container, getContext, startStory, version) {
     ui.transport.onchange=()=>{
         if(ui.transport.value==='comfy'){ui.endpoint.value='http://127.0.0.1:8188';ui.model.value='工作流';ui.defaultVoice.value='default';}
         else {const s=settings().transport==='comfy'?defaults:settings();ui.endpoint.value=s.endpoint;ui.model.value=s.model;ui.defaultVoice.value=s.voice;}
-        showTransport();
+        showTransport();showEngine();
     };
     showTransport();
     ui.endpoint.value = initial.endpoint;
@@ -438,12 +453,20 @@ function mount(container, getContext, startStory, version) {
         const service=previous.reader?.services?.[voiceService(same?previous:{...connection,ttsScheme:ttsEngine(connection)})];
         return ttsEngine(connection,service);
     }
+    let descriptionConnection;
     function showEngine(){
         const current=settings();
         let endpoint;
         try{endpoint=ui.transport.value==='comfy'?comfyServer(ui.endpoint.value.trim()):speechEndpoint(ui.endpoint.value.trim());}
         catch{endpoint=ui.endpoint.value.trim();}
-        const engine=draftEngine({endpoint,model:ui.model.value.trim(),transport:ui.transport.value,engineMode:ui.ttsScheme.value},current);
+        const connection={endpoint,model:ui.model.value.trim(),transport:ui.transport.value,engineMode:ui.ttsScheme.value};
+        const engine=draftEngine(connection,current);
+        const id=voiceService({...connection,ttsScheme:engine});
+        ui.voiceDescriptionRow.hidden=!story || !canSendVoiceDescription(connection,engine);
+        if(id!==descriptionConnection){
+            ui.sendVoiceDescription.checked=voiceDescriptionEnabled(connection,current.reader?.services?.[id]);
+            descriptionConnection=id;
+        }
         ui.engineInfo.textContent=(ui.ttsScheme.value==='auto'?'识别结果：':'已选择：')+(engine==='fish'?'Fish S2-Pro · 方括号标签':'自然语言');
     }
     for(const field of [ui.model,ui.endpoint,ui.ttsScheme])field.addEventListener('input',showEngine);
@@ -655,6 +678,12 @@ function mount(container, getContext, startStory, version) {
             if(voiceService(previous)!==voiceService(update) && previous.endpoint===endpoint && previous.model===model && previous.transport===transport){
                 const reader=previous.reader, service=reader?.services?.[voiceService(previous)];
                 if(service && !reader.services[voiceService(update)])update.reader={...reader,services:{...reader.services,[voiceService(update)]:service}};
+            }
+            if(story && canSendVoiceDescription(update,scheme)){
+                const reader=update.reader || previous.reader || {};
+                const id=voiceService(update),service=reader.services?.[id] || {};
+                const enabled=descriptionConnection===id ? ui.sendVoiceDescription.checked : voiceDescriptionEnabled(update,service);
+                update.reader={...reader,services:{...reader.services,[id]:{...service,sendVoiceDescription:enabled}}};
             }
             if(withWorkflows) Object.assign(update,story.builtinWorkflowSettings(update));
             writeSettings(getContext(), update);
