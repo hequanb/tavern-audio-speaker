@@ -33,7 +33,7 @@ function templateRequest(config,settings,segment,profile,key,signal,preview=fals
 async function sendTemplateRequest(config, settings, segment, profile, key, signal, preview) {
     const t = JSON.parse(config);
     const vars = {
-        'config.model':settings.model, 'segment.text':segment.text, 'segment.language':segment.language || profile?.language || '',
+        'config.model':settings.model, 'segment.text':plainSpeechText(segment.text), 'segment.language':segment.language || profile?.language || '',
         'segment.tone':segment.tone ?? naturalSpeechDirection(profile,'',settings.instructions), 'voice.value':profile?.voice || settings.voice,
         'voice.referenceAudio':profile?.referenceAudio || '', 'voice.referenceText':profile?.referenceText || ''
     };

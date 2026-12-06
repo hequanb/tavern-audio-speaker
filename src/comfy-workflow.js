@@ -346,7 +346,7 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
         }
         if(fishSpeech && !design)text=fishScript || fishText(text,tags.length?tags:roleFishTags(profile),tone);
         const seed=crypto.getRandomValues(new Uint32Array(1))[0];
-        const values={text,tone,language,voice,reference,transcript:profile.referenceText || '',seed:fishSpeech||fishRound?seed%2147483648:seed};
+        const values={text:plainSpeechText(text),tone,language,voice,reference,transcript:profile.referenceText || '',seed:fishSpeech||fishRound?seed%2147483648:seed};
         const cast=[];
         if(round){
             const acceptsRefs=wholeWorkflowReferences(flow);
@@ -469,7 +469,8 @@ async function wholeMeetingClip(plan,runtime){
         }
         speakers.push(row.turnSpeaker ?? id);
         const slot=roles.get(id),profile=cast[slot-1].profile;
-        lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:row.text,anchor:row.anchor,fishScript:row.tts?.text,
+        lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:plainSpeechText(row.text),anchor:row.anchor,
+            fishScript:plainSpeechText(row.tts?.text),
             control:speechDirection(row,profile,settings,roundConfig,row.language || profile.language)});
     }
     if(!lines.length)throw new Error('这一轮没有可合成的发言。');

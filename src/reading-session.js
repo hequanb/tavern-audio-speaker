@@ -606,9 +606,9 @@ function audioQueue(runtime) {
             voiceKeys.set(identity,signature);
         }
         const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
-        const cue=fish?segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone)
+        const cue=fish?plainSpeechText(segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone))
             : speechDirection(segment,profile,settings,cfg,segment.language || profile.language);
-        return readingHash([signature,segment.text,segment.language,segment.tone,cue]);
+        return readingHash([signature,plainSpeechText(segment.text),segment.language,segment.tone,cue]);
     }
     async function load(segment,index) {
         const profile=voiceFor(segment,settings,cfg),hash=await identify(segment,profile);

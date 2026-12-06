@@ -213,6 +213,11 @@ export function naturalSpeechDirection(profile, tone, fallback, language='', inc
     return Array.from(lines.join('\n')).slice(0,1450).join('');
 }
 
+function plainSpeechText(text) {
+    // Only fold styled Latin letters. Other characters stay as written.
+    return text?.replace(/[ℂℊℋℌℍℎℐℑℒℓℕℙℚℛℜℝℤℨℬℭℯℰℱℳℴ\u{1D400}-\u{1D6A5}]/gu,letter=>letter.normalize('NFKC'));
+}
+
 export function synthesize(request, send = globalThis.fetch) {
     return traceDiagnostic('speech.api',()=>requestSpeech(request,send));
 }
@@ -224,7 +229,7 @@ async function requestSpeech({settings,profile,text,instructions,key,signal,tagE
     if (token) headers.Authorization = 'Bearer ' + token;
     const payload = {
         model: settings.model,
-        input: text.trim(),
+        input: plainSpeechText(text.trim()),
         voice: profile?.voice || settings.voice,
         response_format: 'wav',
     };

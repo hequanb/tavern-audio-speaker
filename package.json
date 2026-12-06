@@ -1,6 +1,6 @@
 {
   "name": "tavern-audio-speaker",
-  "version": "0.5.60",
+  "version": "0.5.62",
   "private": true,
   "type": "module",
   "scripts": {

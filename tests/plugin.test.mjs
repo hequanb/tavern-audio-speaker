@@ -8,7 +8,7 @@ const manifest=JSON.parse(await readFile(new URL('../manifest.json',import.meta.
 const entry=new URL('../'+manifest.js,import.meta.url);
 const code=await readFile(entry,'utf8');
 const api=new Function(code.slice(0,code.indexOf('export function onActivate'))+
-    '\nreturn {attachStoryReadingBridge,openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection,readerConfig,writeSettings,voiceService,voiceFor,speechInput,runComfyWorkflow,importComfyWorkflow,wholeMeetingClip};')();
+    '\nreturn {attachStoryReadingBridge,openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection,readerConfig,writeSettings,voiceService,voiceFor,speechInput,renderSpeech,audioQueue,runComfyWorkflow,importComfyWorkflow,wholeMeetingClip};')();
 
 test('SillyTavern can import the manifest entry and resolve each lifecycle hook',async()=>{
     const module=await import(entry.href);
@@ -43,6 +43,27 @@ test('connection-specific voice descriptions supplement natural speech without o
         engine:'vox',sendVoiceDescription:true};
     assert.equal(api.speechInput(row,role,enabled,hasReference).tone,row.tts.instructions);
     assert.equal(render({...enabled,transport:'comfy'}).tone,row.tts.instructions);
+});
+
+test('speech requests read styled Latin as plain letters and preserve the source and other symbols',async t=>{
+    const text='第①句：𝔖𝔞𝔫𝔠𝔱𝔲𝔞𝔯𝔦𝔲𝔪 𝔙𝔬𝔩𝔲𝔭𝔱𝔞𝔱𝔦𝔰 ＆ ℭ！';
+    const plain='第①句：Sanctuarium Voluptatis ＆ C！';
+    const row=Object.freeze({text,speaker:'',language:'zh-CN'});
+    const settings={transport:'speech',endpoint:'https://speech.example.test/v1/audio/speech',model:'sample',voice:'sample'};
+    const requests=[];
+    t.mock.method(globalThis,'fetch',async(_,request)=>{
+        requests.push(JSON.parse(request.body));
+        return new Response('RIFF....WAVEdata',{headers:{'content-type':'audio/wav'}});
+    });
+    await api.renderSpeech(row,{},settings,{engine:'vox'});
+    const tags='[whispering] ';
+    const template=JSON.stringify({body:{input:'{{segment.text}}',language:'{{segment.language}}'}});
+    await api.renderSpeech({...row,tts:{text:tags+text}},{},settings,{engine:'fish',template});
+    assert.deepEqual(requests.map(body=>body.input),[plain,tags+plain]);
+    assert.equal(requests[1].language,row.language);
+    assert.equal(row.text,text);
+    const queue=api.audioQueue({settings,cfg:{engine:'vox'}});
+    assert.equal(await queue.identify(row,{}),await queue.identify({...row,text:plain},{}));
 });
 
 test('all extracted paragraphs are synthesized and saved before playback asks for audio', {timeout:5000},async t=>{
@@ -133,7 +154,7 @@ test('default male and female voices use different embedded references on a save
     delete speechWorkflow.bindings.reference;
     api.writeSettings(context,{...settings,reader:{services:{[api.voiceService(settings)]:{speechWorkflow,roundWorkflow}}}});
     const current=api.readSettings(context),cfg=api.readerConfig(context);
-    const rows=[{speaker:'UNKNOWN|男声',text:'我们去吧。',anchor:0},{speaker:'UNKNOWN|女声',text:'我们去吧。',anchor:1}];
+    const rows=[{speaker:'UNKNOWN|男声',text:'我们去吧。',anchor:0},{speaker:'UNKNOWN|女声',text:'我们去吧。𝔖𝔞𝔫𝔠𝔱𝔲𝔞𝔯𝔦𝔲𝔪！',anchor:1}];
     const profiles=rows.map(row=>api.voiceFor(row,current,cfg));
     assert.deepEqual(profiles.map(p=>p.voiceTarget),['男声','女声']);
     assert.notEqual(profiles[0].referenceAudio,profiles[1].referenceAudio);
@@ -161,6 +182,8 @@ test('default male and female voices use different embedded references on a save
     await api.wholeMeetingClip({segments:rows},{settings:current,cfg:{...cfg,speakerPauseMs:0},key:'',
         signal:new AbortController().signal,library:{clip:async()=>null,saveClip:async()=>{}}});
     const from=(graph,link)=>graph[link[0]].inputs.audio;
+    assert.equal(requests[1][2].inputs.text,'我们去吧。Sanctuarium！');
+    assert.match(requests[2][2].inputs.script,/\[spk2\]我们去吧。Sanctuarium！/u);
     const [male,female]=requests.slice(0,2).map(g=>from(g,g[2].inputs.reference_audio));
     assert.equal(uploads.size,2);
     assert.notEqual(male,female);
