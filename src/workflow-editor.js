@@ -1,8 +1,8 @@
 function builtinWorkflowSettings(settings,connection,workflows) {
     const reader=settings.reader || {}, id=voiceService(connection);
     const service={...reader.services?.[id]};
-    for(const [slot,{name,graph}] of Object.entries(workflows)) {
-        if(!service[slot]) service[slot]=importComfyWorkflow(structuredClone(graph),name);
+    for(const [slot,{name,graph}] of Object.entries(ttsEngine(connection,service)==='fish'?fishWorkflows():workflows)) {
+        if(!service[slot])service[slot]=withFishChineseDefault(importComfyWorkflow(structuredClone(graph),name),slot);
     }
     return {reader:{...reader,services:{...reader.services,[id]:service}}};
 }
@@ -12,14 +12,14 @@ function attachWorkflowEditor(panel,getContext,onChange,workflows) {
     block.innerHTML='<summary>ComfyUI 工作流</summary><p>自有 ComfyUI 也可使用内置工作流。下方按钮只补齐当前连接空缺的项目。想换自己的工作流，可选择 JSON 并保存对应一项。复杂画布请在 ComfyUI 选「导出（API）」。</p>';
     panel.querySelector('[data-field="saveConnection"]').after(block);
     const install=doc.createElement('button'),installStatus=doc.createElement('p');
-    install.type='button';install.className='menu_button';install.textContent='为当前连接补齐三套 VoxCPM2 工作流';
+    install.type='button';install.className='menu_button';
     installStatus.setAttribute('role','status');block.append(install,installStatus);
     install.onclick=()=>{
         try{
             const ctx=getContext(),s=readSettings(ctx);
             if(s.transport!=='comfy')throw new Error('请先保存 ComfyUI 连接。');
             writeSettings(ctx,builtinWorkflowSettings(s,s,workflows));onChange();reload();
-            diagnosticEvent('preset','ok');installStatus.textContent='当前连接的三套工作流已就绪。';
+            diagnosticEvent('preset','ok');installStatus.textContent='已补齐当前方案的内置工作流。';
         }catch(error){diagnosticError('preset',error);installStatus.textContent=error.message;}
     };
     const editors=[];
@@ -64,7 +64,8 @@ function attachWorkflowEditor(panel,getContext,onChange,workflows) {
                 const ctx=getContext(),s=readSettings(ctx);
                 if(s.transport!=='comfy')throw new Error('请先选择 ComfyUI 工作流并保存连接。');
                 const content=slot==='roundWorkflow'?workflowHas(draft,'script')||workflowHas(draft,'dialogue'):workflowHas(draft,'text');
-                if(!draft || !content || (slot==='designWorkflow' && !workflowHas(draft,'tone')))
+                const fishDesign=slot==='designWorkflow' && draft?.output && Object.values(reachableWorkflow(draft)).some(n=>n.class_type==='FishS2TTS');
+                if(!draft || !content || (slot==='designWorkflow' && !fishDesign && !workflowHas(draft,'tone')))
                     throw new Error('请选择音频输出，绑定台词'+(slot==='designWorkflow'?'和声音描述':'')+'，并检查它们与输出节点相连。');
                 const bindings=Object.values(draft.bindings).filter(Boolean);
                 if(new Set(bindings).size!==bindings.length)throw new Error('同一个节点输入不能绑定到多个字段。');
@@ -75,6 +76,11 @@ function attachWorkflowEditor(panel,getContext,onChange,workflows) {
         };
         editors.push(()=>show(readerConfig(getContext())[slot]));
     }
-    function reload(){installStatus.textContent='';block.hidden=readSettings(getContext()).transport!=='comfy';editors.forEach(f=>f());}
+    function reload(){
+        const settings=readSettings(getContext());
+        installStatus.textContent='';block.hidden=settings.transport!=='comfy';
+        install.textContent=readerConfig(getContext()).engine==='fish'?'补齐 Fish FP8 逐句和整轮工作流':'补齐 VoxCPM2 三套工作流';
+        editors.forEach(f=>f());
+    }
     reload();return {reload};
 }

@@ -102,7 +102,63 @@ function workflowHas(flow,token) {
 
 function wholeWorkflowReferences(flow) {
     return Boolean(flow?.output && (workflowHas(flow,'dialogue') || Object.values(reachableWorkflow(flow))
-        .some(n=>['RunningHub_VoxCPM_MultiSpeaker','RunningHub_VoxCPM_MultiSpeaker_ListReference'].includes(n.class_type))));
+        .some(n=>['RunningHub_VoxCPM_MultiSpeaker','RunningHub_VoxCPM_MultiSpeaker_ListReference','FishS2MultiSpeakerTTS'].includes(n.class_type))));
+}
+
+function fishWorkflows() {
+    const inputs={model_path:'s2-pro-fp8',language:'zh',device:'cuda',precision:'bfloat16',attention:'sdpa',
+        max_new_tokens:0,chunk_length:200,temperature:0.7,top_p:0.7,repetition_penalty:1.2,seed:'{{seed}}',
+        keep_model_loaded:true,offload_to_cpu:false,compile_model:false};
+    const output={class_type:'PreviewAudio',inputs:{audio:['2',0]}};
+    return {
+        speechWorkflow:{name:'Fish S2-Pro FP8 · 逐句朗读',graph:{
+            1:{class_type:'LoadAudio',inputs:{audio:'{{reference}}'}},
+            2:{class_type:'FishS2VoiceCloneTTS',inputs:{...inputs,text:'{{text}}',reference_audio:['1',0],reference_text:'{{transcript}}'}},
+            3:output}},
+        roundWorkflow:{name:'Fish S2-Pro FP8 · 整轮连播',graph:{
+            2:{class_type:'FishS2MultiSpeakerTTS',inputs:{...inputs,text:'{{script}}',num_speakers:'2',pause_after_speaker:0.5}},
+            3:output}}
+    };
+}
+
+function withFishChineseDefault(flow,slot) {
+    // Built-ins are saved per connection. Older copies also auto-bound language
+    // to the text model's locale, which is not the Fish node's language menu.
+    if(!flow)return flow;
+    const stock=fishWorkflows()[slot];
+    const node=flow.graph?.[2];
+    if(!stock || flow.name!==stock.name || node?.class_type!==stock.graph[2].class_type ||
+        !['auto','zh'].includes(node.inputs.language))return flow;
+    const {language,...bindings}=flow.bindings || {};
+    if(language && language!==JSON.stringify(['2','language']))return flow;
+    if(node.inputs.language==='zh' && !language)return flow;
+    return {...flow,bindings,graph:{...flow.graph,2:{...node,inputs:{...node.inputs,language:'zh'}}}};
+}
+
+function fishSampleWorkflow(settings,cfg) {
+    if(ttsEngine(settings,cfg)!=='fish')return null;
+    for(const flow of [cfg.speechWorkflow,cfg.roundWorkflow]){
+        if(!flow?.output)continue;
+        const candidates=Object.values(reachableWorkflow(flow)).filter(
+            node=>['FishS2VoiceCloneTTS','FishS2MultiSpeakerTTS'].includes(node.class_type));
+        if(candidates.length!==1)continue;
+        const source=candidates[0].inputs;
+        const {text,reference_audio,reference_text,...inputs}=fishWorkflows().speechWorkflow.graph[2].inputs;
+        if(typeof source.model_path!=='string' || !source.model_path.trim() || source.model_path.includes('{{'))continue;
+        const linked=Object.keys(inputs).some(name=>Array.isArray(source[name]));
+        if(linked)continue;
+        for(const name of Object.keys(inputs))if(Object.hasOwn(source,name))inputs[name]=source[name];
+        return {name:'Fish · 无参考音试音',output:'2',bindings:{},fishSample:true,graph:{
+            1:{class_type:'FishS2TTS',inputs:{...inputs,text:'{{text}}',seed:'{{seed}}'}},
+            2:{class_type:'PreviewAudio',inputs:{audio:['1',0]}}
+        }};
+    }
+    return null;
+}
+
+function fishTokenLimit(text) {
+    // Leave room for slow acting and tokenizer differences between languages.
+    return Math.min(4096,Math.max(256,Math.ceil((Array.from(text).length*14+128)/64)*64));
 }
 
 function workflowGraph(flow,values) {
@@ -128,11 +184,14 @@ function workflowGraph(flow,values) {
 function spaceVoxMeetingTurns(graph,id,lines){
     const runs=[];
     for(const line of lines){
-        if(!runs.length || line.pauseBeforeMs)runs.push({slots:new Set(),text:[]});
-        runs.at(-1).slots.add(line.slot);
-        runs.at(-1).text.push('[spk'+line.slot+']'+line.text.replace(/[\r\n]+/gu,' '));
+        const previous=runs.at(-1);
+        if(!previous || line.pauseBeforeMs || (previous.controls.has(line.slot) && previous.controls.get(line.slot)!==line.control))
+            runs.push({controls:new Map(),text:[],pause:line.pauseBeforeMs});
+        const run=runs.at(-1);
+        run.controls.set(line.slot,line.control);
+        run.text.push('[spk'+line.slot+']'+line.text.replace(/[\r\n]+/gu,' '));
     }
-    if(runs.length<2)return;
+    if(!runs.length || (runs.length===1 && [...runs[0].controls.values()].every(control=>control===undefined)))return;
     const original=graph[id];
     let serial=0;
     function add(node){
@@ -141,12 +200,21 @@ function spaceVoxMeetingTurns(graph,id,lines){
         graph[key]=node;
         return [key,0];
     }
-    const silence=add({class_type:'EmptyAudio',inputs:{duration:lines.find(line=>line.pauseBeforeMs).pauseBeforeMs/1000,sample_rate:8000,channels:1}});
-    const parts=[];
+    const silence=new Map(),parts=[];
     for(const run of runs){
-        if(parts.length)parts.push(silence);
+        if(parts.length && run.pause){
+            if(!silence.has(run.pause))silence.set(run.pause,add({class_type:'EmptyAudio',inputs:{
+                duration:run.pause/1000,sample_rate:8000,channels:1}}));
+            parts.push(silence.get(run.pause));
+        }
         const inputs={...original.inputs,script:run.text.join('\n')};
-        for(const key of Object.keys(inputs))if(/^audio_\d+$/u.test(key) && !run.slots.has(Number(key.slice(6))))delete inputs[key];
+        if([...run.controls.values()].some(control=>control!==undefined)){
+            if(Object.hasOwn(inputs,'speaker_controls'))inputs.speaker_controls=[...run.controls]
+                .filter(([,control])=>control).map(([slot,control])=>'[spk'+slot+']'+control).join('\n');
+            else for(const [slot,control] of run.controls)inputs['control_'+slot]=control || '';
+        }
+        if(runs.length===1){graph[id]={...original,inputs};return;}
+        for(const key of Object.keys(inputs))if(/^audio_\d+$/u.test(key) && !run.controls.has(Number(key.slice(6))))delete inputs[key];
         parts.push(add({...original,inputs}));
     }
     function join(start,end){
@@ -210,10 +278,10 @@ function callComfyWorkflow(flow,args) {
     const stage=args.design?'comfy.design':args.round?'comfy.round':args.batch?'comfy.batch':'comfy.speech';
     return traceDiagnostic(stage,()=>runComfyWorkflow(flow,args),{items:args.batch?.length || args.round?.lines?.length || 1});
 }
-async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,key,signal,round,batch}) {
+async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fishScript,key,signal,round,batch,design=false}) {
     if(!flow)throw new Error('请在「ComfyUI 工作流」中导入并保存对应的工作流。');
     const base=comfyServer(settings.endpoint), headers=extractionAuth(key);
-    const timeout=AbortSignal.timeout(Math.min(2147483647,180000*(batch?.length||1)));
+    const timeout=AbortSignal.timeout(Math.min(2147483647,(round && ttsEngine(settings,{roundWorkflow:flow})==='fish'?600000:180000)*(batch?.length||1)));
     const stop=signal?AbortSignal.any([signal,timeout]):timeout;
     async function call(path,options={}){
         const r=await fetch(base+path,{...options,credentials:'omit',redirect:'error',signal:stop,headers:{...headers,...options.headers}});
@@ -246,21 +314,61 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,key
         const path=[file.subfolder,file.name].filter(Boolean).join('/');
         uploaded.set(profile.referenceAudio,path);return path;
     }
-    async function makeGraph({profile,text,tone,language},round){
+    async function makeGraph({profile,text,tone,language,fishScript},round){
+        const nodes=Object.values(reachableWorkflow(flow));
+        const fishSpeech=nodes.some(n=>['FishS2TTS','FishS2VoiceCloneTTS'].includes(n.class_type));
+        const fishRound=round && nodes.some(n=>n.class_type==='FishS2MultiSpeakerTTS');
         const voice=profile.voice||settings.voice||'';
-        const reference=workflowHas(flow,'reference')?await referenceFile(profile):'';
+        const tags=fishSpeech?roleFishTags(profile):[];
+        let reference=workflowHas(flow,'reference')?await referenceFile(profile):'';
+        if(fishSpeech && !reference && workflowHas(flow,'reference')){
+            const fallback=defaultReadingVoice(settings,{speechWorkflow:flow});
+            reference=await referenceFile(fallback);
+            if(reference)profile=fallback;
+        }
+        if(fishSpeech && !design)text=fishScript || fishText(text,tags.length?tags:roleFishTags(profile),tone);
         const seed=crypto.getRandomValues(new Uint32Array(1))[0];
-        const values={text,tone,language,voice,reference,transcript:profile.referenceText || '',seed};
+        const values={text,tone,language,voice,reference,transcript:profile.referenceText || '',seed:fishSpeech||fishRound?seed%2147483648:seed};
         const cast=[];
         if(round){
             const acceptsRefs=wholeWorkflowReferences(flow);
             for(const role of round.cast)cast.push({...role,file:acceptsRefs?await referenceFile(role.profile):''});
-            values.script=round.lines.map(l=>'[spk'+l.slot+']'+l.text.replace(/[\r\n]+/gu,' ')).join('\n');
+            values.script=round.lines.map(l=>{
+                const text=fishRound?l.fishScript || fishText(l.text,cast[l.slot-1].tags,l.tone):l.text;
+                return (fishRound?'[speaker_'+l.slot+']: ':'[spk'+l.slot+']')+text.replace(/[\r\n]+/gu,' ');
+            }).join('\n');
             values.speakers=cast.map((r,i)=>'[spk'+(i+1)+']'+r.control).join('\n');
             values.dialogue=JSON.stringify(round.lines.map(l=>({...l,voice:cast[l.slot-1].profile.voice||'',reference:cast[l.slot-1].file})));
         }
         const graph=workflowGraph(flow,values);
+        if(fishSpeech)for(const node of Object.values(graph)){
+            if(!['FishS2TTS','FishS2VoiceCloneTTS'].includes(node.class_type))continue;
+            if(node.inputs.max_new_tokens===0)node.inputs.max_new_tokens=fishTokenLimit(text);
+        }
         if(round)for(const [id,node] of Object.entries(graph)){
+            if(node.class_type==='FishS2MultiSpeakerTTS'){
+                if(cast.length>10)throw new Error('这套 Fish 整轮工作流最多支持十种声音。请改用按发言顺序朗读。');
+                const fallback=defaultReadingVoice(settings,{forWholeRound:true,roundWorkflow:flow});
+                for(const role of cast){
+                    if(role.file)continue;
+                    role.file=await referenceFile(fallback);
+                    if(role.file)role.profile=fallback;
+                }
+                if(cast.some(role=>!role.file))throw new Error('Fish 整轮配音需要每个角色有参考音频。请绑定角色参考音或配置默认参考音。');
+                if(node.inputs.max_new_tokens===0)node.inputs.max_new_tokens=Math.max(...round.lines.map(l=>fishTokenLimit(l.text)));
+                // DynamicCombo requires at least two references, even if the script uses one.
+                const slots=cast.length===1?[cast[0],cast[0]]:cast;
+                node.inputs.num_speakers=String(slots.length);
+                node.inputs.pause_after_speaker=Math.min(2,(round.lines.find(l=>l.pauseBeforeMs)?.pauseBeforeMs || 0)/1000);
+                slots.forEach((role,i)=>{
+                    let key='tts_ref_'+id+'_'+i;
+                    while(Object.hasOwn(graph,key))key+='_';
+                    graph[key]={class_type:'LoadAudio',inputs:{audio:role.file}};
+                    node.inputs['num_speakers.speaker_'+(i+1)+'_audio']=[key,0];
+                    node.inputs['num_speakers.speaker_'+(i+1)+'_ref_text']=role.profile.referenceText||'';
+                });
+                continue;
+            }
             const fixed=node.class_type==='RunningHub_VoxCPM_MultiSpeaker';
             if(!fixed && node.class_type!=='RunningHub_VoxCPM_MultiSpeaker_ListReference')continue;
             if(fixed && cast.length>5)throw new Error('这个多人节点最多支持五种声音，请换动态多人节点或按发言顺序朗读。');
@@ -279,7 +387,7 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,key
         for(const item of batch)graphs.push(await makeGraph(item));
         ({graph,outputs}=combineSpeechGraphs(graphs,flow.output));
     }else{
-        graph=await makeGraph({profile,text,tone,language},round);
+        graph=await makeGraph({profile,text,tone,language,fishScript},round);
         outputs=[flow.output];
     }
     let job,done=false;
@@ -332,14 +440,16 @@ async function wholeMeetingClip(plan,runtime){
         else id='name:'+normalizedName(findProfile(settings.profiles,row.speaker)?.name||row.speaker);
         if(!roles.has(id)){
             const profile=voiceFor(row,settings,{...cfg,forWholeRound:true});
-            const control=[profile.voiceGuide?.description||profile.designDescription,profile.instructions||row.tone,profile.language||row.language].filter(Boolean).join('。');
-            roles.set(id,cast.length+1);cast.push({profile,control});
+            const control=naturalSpeechDirection(profile,'',settings.instructions,profile.language);
+            roles.set(id,cast.length+1);cast.push({profile,control,tags:roleFishTags(profile)});
         }
         speakers.push(row.turnSpeaker ?? id);
-        lines.push({slot:roles.get(id),speaker:row.speaker,language:row.language,tone:row.tone,text:row.text,anchor:row.anchor});
+        const slot=roles.get(id),profile=cast[slot-1].profile;
+        lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:row.text,anchor:row.anchor,fishScript:row.tts?.text,
+            control:row.tts?.instructions || naturalSpeechDirection(profile,row.tone,settings.instructions,row.language || profile.language)});
     }
     if(!lines.length)throw new Error('这一轮没有可合成的发言。');
-    const originalHash=await readingHash(['whole-meeting',voiceService(settings),cfg.roundWorkflow,lines,cast.map(r=>[r.control,r.profile.voice,r.profile.referenceAudio])]);
+    const originalHash=await readingHash(['whole-meeting',voiceService(settings),cfg.roundWorkflow,lines,cast.map(r=>[r.control,r.tags,r.profile.voice,r.profile.referenceText,r.profile.referenceAudio])]);
     const pauseMs=cfg.speakerPauseMs ?? readerDefaults.speakerPauseMs;
     const paced=lines.map((line,i)=>({...line,pauseBeforeMs:i>0 && speakers[i]!==speakers[i-1]?pauseMs:0}));
     const hash=paced.some(l=>l.pauseBeforeMs)?await readingHash([originalHash,paced.map(l=>l.pauseBeforeMs)]):originalHash;

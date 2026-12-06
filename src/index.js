@@ -81,6 +81,7 @@ const voicePresets = [
 ];
 
 function voiceService(settings) {
+    if(settings.ttsScheme==='fish')return JSON.stringify(['fish',settings.transport,settings.endpoint,settings.model]);
     if(settings.transport==='comfy')return JSON.stringify(['comfy',settings.endpoint,settings.model]);
     return JSON.stringify([settings.endpoint, settings.model]);
 }
@@ -173,10 +174,31 @@ export function speechEndpoint(value) {
     return url.href;
 }
 
+export function naturalSpeechDirection(profile, tone, fallback, language='') {
+    const guide=profile?.voiceGuide;
+    const parts=[
+        ['声音描述',guide?.description || profile?.designDescription || profile?.voiceTarget],
+        ['日常语气',profile?.instructions || guide?.dailyTone],
+        ['当句演绎',tone],
+        ['朗读语言',language],
+    ];
+    const seen=new Set();
+    const lines=[];
+    for(const [label,input] of parts){
+        const value=String(input || '').trim();
+        if(!value || seen.has(value))continue;
+        lines.push(label+'：'+value);
+        seen.add(value);
+    }
+    if(!lines.length && fallback?.trim())return fallback.trim();
+    if(fallback?.trim() && !parts.slice(0,3).some(([,v])=>v?.trim()))lines.unshift(fallback.trim());
+    return Array.from(lines.join('\n')).slice(0,1450).join('');
+}
+
 export function synthesize(request, send = globalThis.fetch) {
     return traceDiagnostic('speech.api',()=>requestSpeech(request,send));
 }
-async function requestSpeech({settings,profile,text,instructions,key,signal},send) {
+async function requestSpeech({settings,profile,text,instructions,key,signal,tagEngine=false},send) {
     if (!text.trim()) throw new Error('请先输入台词。');
     const endpoint = speechEndpoint(settings.endpoint);
     const headers = { 'Content-Type': 'application/json' };
@@ -188,7 +210,7 @@ async function requestSpeech({settings,profile,text,instructions,key,signal},sen
         voice: profile?.voice || settings.voice,
         response_format: 'wav',
     };
-    const tone = instructions.trim() || profile?.instructions || settings.instructions;
+    const tone = tagEngine ? '' : instructions?.trim() || profile?.instructions || settings.instructions;
     if (tone) payload.instructions = tone;
     const comfy = isLocalVoxCPM(settings);
     if (comfy && profile?.referenceAudio) payload.reference_audio = profile.referenceAudio;
@@ -283,6 +305,9 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<p>这里连接实际生成声音的 TTS 服务。默认音色用于未知声线，或你允许回退的角色。</p>'
     + '<button type="button" class="menu_button" data-field="useComfy">使用本机 ComfyUI · VoxCPM2（三套内置工作流）</button>'
     + '<p data-field="comfyHelp">一次配置朗读、声音设计和整轮多人。默认连接本机 8188。请先启动带兼容 VoxCPM2 节点与模型的 ComfyUI，然后选旁白试听。路人预设可另外绑定参考音。</p>'
+    + '<button type="button" class="menu_button" data-field="useFish">使用本机 Fish S2-Pro FP8 · 8189</button>'
+    + '<details><summary>高级 · 提示词引擎</summary><label>引擎类型<select class="text_pole" data-field="ttsScheme"><option value="auto">自动识别</option><option value="vox">自然语言（VoxCPM2 / Gemini / 通用）</option><option value="fish">Fish S2-Pro（标签）</option></select></label><p data-field="engineInfo" role="status"></p></details>'
+    + '<p>方案决定使用哪套文本 LLM 提示词。可在「朗读设置 → 文本 LLM 提示词预设」查看或编辑。</p>'
     + '<label data-field="transportRow">接入方式<select class="text_pole" data-field="transport"><option value="speech">语音 API</option><option value="comfy">ComfyUI 工作流</option></select></label>'
     + '<label>服务地址<input class="text_pole" data-field="endpoint" spellcheck="false"></label>'
     + '<p data-field="endpointHelp"></p>'
@@ -335,9 +360,10 @@ function mount(container, getContext, startStory, version) {
     };
     const rememberKey=makeKeyButton('在此设备记住代理密钥'), forgetKey=makeKeyButton('忘记此地址的代理密钥');
     async function connectionKey(selected) {
-        if(selected.endpoint!==keyEndpoint)return '';
-        const manual=value('key');
-        if(manual)return manual;
+        if(selected.endpoint===keyEndpoint){
+            const manual=value('key');
+            if(manual)return manual;
+        }
         return vault.read(selected.endpoint).catch(()=>'');
     }
     async function changeStoredKey(remember) {
@@ -387,7 +413,9 @@ function mount(container, getContext, startStory, version) {
     const initial = settings();
     ui.transportRow.hidden=!story;
     ui.useComfy.hidden=ui.comfyHelp.hidden=!story;
+    ui.useFish.hidden=!story;
     ui.transport.value=initial.transport||'speech';
+    ui.ttsScheme.value=initial.engineMode || 'auto';
     function showTransport(){
         ui.endpointHelp.textContent=ui.transport.value==='comfy'?'填写 ComfyUI 根地址，例如 http://127.0.0.1:8188。模型栏是这套配置的名字。保存后可在下方查看或更换工作流。':'语音 API 可以填写基础地址 /v1 或完整语音端点。';
     }
@@ -399,6 +427,21 @@ function mount(container, getContext, startStory, version) {
     showTransport();
     ui.endpoint.value = initial.endpoint;
     ui.model.value = initial.model;
+    function draftEngine(connection,previous=settings()) {
+        const same=connection.endpoint===previous.endpoint && connection.model===previous.model && connection.transport===previous.transport;
+        const service=previous.reader?.services?.[voiceService(same?previous:{...connection,ttsScheme:ttsEngine(connection)})];
+        return ttsEngine(connection,service);
+    }
+    function showEngine(){
+        const current=settings();
+        let endpoint;
+        try{endpoint=ui.transport.value==='comfy'?comfyServer(ui.endpoint.value.trim()):speechEndpoint(ui.endpoint.value.trim());}
+        catch{endpoint=ui.endpoint.value.trim();}
+        const engine=draftEngine({endpoint,model:ui.model.value.trim(),transport:ui.transport.value,engineMode:ui.ttsScheme.value},current);
+        ui.engineInfo.textContent=(ui.ttsScheme.value==='auto'?'识别结果：':'已选择：')+(engine==='fish'?'Fish S2-Pro · 方括号标签':'自然语言');
+    }
+    for(const field of [ui.model,ui.endpoint,ui.ttsScheme])field.addEventListener('input',showEngine);
+    showEngine();
     ui.defaultVoice.value = initial.voice;
     ui.defaultTone.value = initial.instructions;
     refreshProfiles();
@@ -468,8 +511,9 @@ function mount(container, getContext, startStory, version) {
         const scope = profileScope(getContext());
         let profile = { ...previous, name, aliases, voice, instructions: value('instructions') };
         const guide=story?.guide?.();
-        if(guide && (guide.basis || guide.description || profile.instructions || previous?.voiceGuide)){
-            const changed=guide.basis!==previous?.voiceGuide?.basis || guide.description!==previous?.voiceGuide?.description || profile.instructions!==previous?.instructions;
+        if(guide && (guide.basis || guide.description || guide.fishTags?.length || profile.instructions || previous?.voiceGuide)){
+            const changed=guide.basis!==previous?.voiceGuide?.basis || guide.description!==previous?.voiceGuide?.description || profile.instructions!==previous?.instructions ||
+                JSON.stringify(guide.fishTags)!==JSON.stringify(previous?.voiceGuide?.fishTags);
             profile.voiceGuide={...guide,dailyTone:profile.instructions,origin:changed || designed?.guideOnly?'manual':previous?.voiceGuide?.origin||'manual'};
         }
         try { if (story?.saveProfile) profile = await story.saveProfile(profile, previous, designed); }
@@ -594,10 +638,21 @@ function mount(container, getContext, startStory, version) {
                 say('已保存语音连接和默认声音。');
             }
             ui.endpoint.value = endpoint;
-            const update={transport,endpoint,model,voice,instructions:value('defaultTone')};
+            const previous=settings();
+            const current={transport,endpoint,model,voice,instructions:value('defaultTone'),engineMode:ui.ttsScheme.value || 'auto'};
+            const scheme=draftEngine(current,previous);
+            const {transport:previousTransport,endpoint:previousEndpoint,model:previousModel,voice:previousVoice,instructions:previousTone}=previous;
+            const ttsConnections={...previous.ttsConnections,[ttsScheme(previous.ttsScheme)]:{
+                transport:previousTransport,endpoint:previousEndpoint,model:previousModel,voice:previousVoice,instructions:previousTone,engineMode:previous.engineMode},[scheme]:current};
+            const update={...current,ttsScheme:scheme,ttsConnections};
+            if(voiceService(previous)!==voiceService(update) && previous.endpoint===endpoint && previous.model===model && previous.transport===transport){
+                const reader=previous.reader, service=reader?.services?.[voiceService(previous)];
+                if(service && !reader.services[voiceService(update)])update.reader={...reader,services:{...reader.services,[voiceService(update)]:service}};
+            }
             if(withWorkflows) Object.assign(update,story.builtinWorkflowSettings(update));
             writeSettings(getContext(), update);
             story?.connectionChanged?.();
+            showEngine();
             ui.edit.onchange();
             return true;
         } catch (error) {
@@ -608,20 +663,35 @@ function mount(container, getContext, startStory, version) {
     ui.saveConnection.onclick=()=>saveConnection();
 
     ui.useComfy.onclick = () => {
-        const current=settings();
+        const selected=settings();
+        const saved=selected.ttsScheme==='fish' && selected.ttsConnections?.vox;
+        const current=saved ? {...selected,...saved,ttsScheme:'vox'} : selected;
         const service=current.reader?.services?.[voiceService(current)] || {};
         const hasVoxFlow=['speechWorkflow','designWorkflow','roundWorkflow'].some(slot=>
             Object.values(service[slot]?.graph || {}).some(node=>node.inputs?.model_name==='VoxCPM2'));
-        const reuse=current.transport==='comfy' && (isLocalVoxCPM(current) ||
+        const reuse=current.ttsScheme!=='fish' && current.transport==='comfy' && (isLocalVoxCPM(current) ||
             (hasVoxFlow && ['127.0.0.1','localhost','[::1]'].includes(new URL(current.endpoint).hostname)));
-        ui.transport.value='comfy';showTransport();
+        ui.ttsScheme.value='auto';ui.transport.value='comfy';showTransport();
         ui.endpoint.value=reuse?current.endpoint:'http://127.0.0.1:8188';
         ui.model.value=reuse?current.model:'VoxCPM2';
         ui.defaultVoice.value=reuse?current.voice:builtInDefaultVoice;
+        ui.defaultTone.value=reuse?(current.instructions||''):'';
         if(saveConnection(true)){
             diagnosticEvent('preset','ok');
             say('已配置本机 ComfyUI。朗读、声音设计和整轮多人工作流都已就绪，已有自定义工作流优先。');
         }
+    };
+    ui.useFish.onclick=()=>{
+        const current=settings();
+        const saved=current.ttsConnections?.fish;
+        const previous=(current.ttsScheme==='fish'?current:saved);
+        const reuse=previous?.transport==='comfy' && previous.endpoint==='http://127.0.0.1:8189';
+        ui.ttsScheme.value='auto';ui.transport.value='comfy';showTransport();
+        ui.endpoint.value='http://127.0.0.1:8189';
+        ui.model.value=reuse?previous.model:'Fish S2-Pro FP8';
+        ui.defaultVoice.value=reuse?previous.voice:builtInDefaultVoice;
+        ui.defaultTone.value=reuse?(previous.instructions||''):'';
+        if(saveConnection(true))say('已选 Fish S2-Pro FP8。请启动本机 Fish 服务；角色音色使用参考录音。');
     };
     function chooseLine() {
         const line = lines[Number(ui.line.value)];

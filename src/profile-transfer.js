@@ -94,6 +94,8 @@ function portableProfile(source,preset=false) {
     const profile=profileText(source,['instructions','language','voiceTarget','personalityOverride','roleNotes']);
     if(isProfileRecord(source.voiceGuide)){
         profile.voiceGuide=profileText(source.voiceGuide,['basis','description','dailyTone','origin']);
+        if(Array.isArray(source.voiceGuide.fishTags))profile.voiceGuide.fishTags=source.voiceGuide.fishTags
+            .filter(tag=>typeof tag==='string' && tag.length<=48).slice(0,6);
     }
     if(isProfileRecord(source.bindings)){
         profile.bindings=Object.fromEntries(Object.entries(source.bindings).map(([key,binding])=>{

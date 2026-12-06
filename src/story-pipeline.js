@@ -2,7 +2,12 @@
 // are reconstructed from the current floor, including after an insertion.
 async function storyParagraphs(source,cfg) {
     const seen=new Map();
-    const scope=await readingHash([source.identity,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books]);
+    const fingerprint=[source.identity,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books];
+    if(cfg.engine)fingerprint.push(cfg.engine,cfg.voiceDefaults,'ready-tts-v1');
+    if(cfg.engine==='fish')fingerprint.push(cfg.maxChars);
+    const guidance=extractionOverride(cfg) || cfg.promptPreset?.extraction;
+    if(guidance)fingerprint.push(guidance);
+    const scope=await readingHash(fingerprint);
     return Promise.all(source.pieces.map(async(piece,anchor)=>{
         const units=readingUnits([piece]).map(unit=>({...unit,anchor}));
         const before=source.pieces[anchor-1];
@@ -76,7 +81,7 @@ async function loadReadingPlan(source,runtime,signal) {
     if(missing.length){
         // An exact 0.5.22 cache hit can seed the per-paragraph records without another request.
         const legacyKey='plan-'+await readingHash([3,source.identity,units,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books]);
-        const old=await library.record(legacyKey);
+        const old=extractionOverride(cfg) || cfg.promptPreset?.extraction ? null : await library.record(legacyKey);
         const migrate=old?.plan && (offline || old.fingerprint===await readingHash([candidates,books]));
         if(offline && !migrate)throw offline;
         const start=runtime.startAnchor||0;
@@ -113,15 +118,9 @@ async function loadReadingPlan(source,runtime,signal) {
 }
 
 async function storySpeechChunks(rows,limit,queue,library) {
-    const chunks=rows.flatMap(row=>{
-        let end=0;
-        return splitSpeech(row.text,limit).map(text=>{
-            const at=row.text.indexOf(text,end);end=at+text.length;
-            return {...row,text,offset:row.offset+at};
-        });
-    });
+    const chunks=rows.flatMap(row=>splitSpeechSegments(row,limit));
     function canJoin(a,b){
-        return a && a.offset+a.text.length===b.offset && a.speaker===b.speaker && a.speakerId===b.speakerId && a.tone===b.tone && a.language===b.language &&
+        return a && !a.tts && !b.tts && a.offset+a.text.length===b.offset && a.speaker===b.speaker && a.speakerId===b.speakerId && a.tone===b.tone && a.language===b.language &&
             Array.from(a.text).length+Array.from(b.text).length<=limit;
     }
     if(!chunks.some((row,i)=>canJoin(chunks[i-1],row)))return chunks;
@@ -153,8 +152,7 @@ function enqueueStoryAudioBatch(entries,runtime){
             const row=e.slot.chunks[e.index],profile=voiceFor(row,settings,cfg);
             const hash=await e.slot.queue.identify(row,profile);
             e.slot.hashes[e.index]=hash;
-            return {hash,cached:await library.clip(hash),input:{profile,text:row.text,
-                tone:row.tone||profile.instructions||settings.instructions||'',language:row.language||profile.language||''}};
+            return {hash,cached:await library.clip(hash),input:speechInput(row,profile,settings,cfg)};
         }));
         signal.throwIfAborted();
         const owners=[];

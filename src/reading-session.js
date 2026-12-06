@@ -273,7 +273,7 @@ function attachVoiceFields(panel, settings, config, readArchiveDossier, onDossie
                 if(!reference.files?.[0] && cfg.allowDefault!==false)voice=defaultReadingVoice(current,cfg);
                 else throw new Error(voice.referenceAudio?'当前语音服务无法使用参考录音。':'请填写音色，或选择参考录音。');
             }
-            return {...draft,language:lang.value.trim(),...voice};
+            return {...draft,voiceGuide:previous?.voiceGuide,voiceTarget:previous?.voiceTarget,language:lang.value.trim(),...voice};
         },
         async saveProfile(profile,previous,designed) {
             const s=settings();
@@ -312,6 +312,9 @@ async function contextForFloor(context, floor, cfg, units, profiles) {
             person.profile={...archive,...(person.gender && {gender:person.gender}),...(local?.personalityOverride && {personality:local.personalityOverride})};
         }
         if(local?.roleNotes)person.roleNotes=local.roleNotes;
+        if(local?.voiceGuide?.description)person.voiceGuide=local.voiceGuide.description;
+        if(local?.instructions)person.voiceStyle=local.instructions.slice(0,240);
+        if(cfg.engine==='fish' && roleFishTags(local).length)person.fishTags=roleFishTags(local);
     }
     const getBook=helperApi('getWorldbook');
     const books=[];
@@ -327,14 +330,22 @@ async function contextForFloor(context, floor, cfg, units, profiles) {
     return { candidates, books };
 }
 
+function speechInput(segment,profile,settings,cfg) {
+    const language=segment.language || profile.language || '';
+    const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
+    const text=fish && settings.transport!=='comfy'
+        ? segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone) : segment.text;
+    const tone=fish ? (settings.transport==='comfy'?segment.tone || '':'')
+        : segment.tts?.instructions || naturalSpeechDirection(profile,segment.tone,settings.instructions,language);
+    return {profile,text,tone,language,...(fish && {fishScript:segment.tts?.text})};
+}
+
 function renderSpeech(segment,profile,settings,cfg,key,signal) {
-    if(settings.transport==='comfy')return callComfyWorkflow(cfg.speechWorkflow,{settings,profile,text:segment.text,
-        tone:segment.tone||profile.instructions||settings.instructions||'',language:segment.language||profile.language||'',key,signal});
-    if(cfg.template) return templateRequest(cfg.template,settings,segment,profile,key,signal);
-    const tone=segment.tone || profile.instructions || settings.instructions;
-    const language=segment.language || profile.language;
-    const instructions=[language && ('朗读语言 '+language),tone].filter(Boolean).join('。');
-    return synthesize({settings,profile,text:segment.text,instructions,key,signal});
+    const input=speechInput(segment,profile,settings,cfg);
+    if(settings.transport==='comfy')return callComfyWorkflow(cfg.speechWorkflow,{settings,...input,key,signal});
+    if(cfg.template)return templateRequest(cfg.template,settings,input,profile,key,signal);
+    return synthesize({settings,profile,text:input.text,instructions:input.tone,key,signal,
+        tagEngine:(cfg.engine || ttsEngine(settings,cfg))==='fish'});
 }
 
 function withCharacterDossiers(rows,candidates) {
@@ -388,8 +399,8 @@ function meetingQueue(rows, plan, runtime, rememberPeople, candidates=[]) {
     const groups = rows.map(()=>[]);
     const segments=resolved.map(row=>({...row,turnSpeaker:readingSpeakerKey(row,rows[row.anchor],runtime.settings.profiles)}));
     for(const row of segments) {
-        for(const text of splitSpeech(row.text,runtime.cfg.maxChars))
-            groups[row.anchor].push({index:index++,row:{...row,text}});
+        for(const segment of splitSpeechSegments(row,runtime.cfg.maxChars))
+            groups[row.anchor].push({index:index++,row:segment});
     }
     return {queue:audioQueue(runtime),groups,segments};
 }
@@ -398,8 +409,8 @@ function prepareMeetingRound(rows, runtime, rememberPeople, processing='provided
     runtime.signal.throwIfAborted();
     const units = readingUnits(rows);
     if(processing==='extract')return extractMeetingRound(rows,units,runtime,rememberPeople);
-    const metadata = units.map(({anchor},id)=>({id,language:rows[anchor].language,tone:rows[anchor].tone}));
-    return meetingQueue(rows,finishPlan(units,metadata,'original',[]),runtime,rememberPeople);
+    const metadata = units.map(({anchor},id)=>({id,language:rows[anchor].language,tone:rows[anchor].tone,tts:rows[anchor].tts}));
+    return meetingQueue(rows,finishPlan(units,metadata,'original',[],false,null,runtime.cfg.engine),runtime,rememberPeople);
 }
 
 async function meetingActors(rows, runtime, ctx, floor) {
@@ -431,6 +442,7 @@ async function meetingActors(rows, runtime, ctx, floor) {
             if(local.voiceGuide){actor.voiceGuide=local.voiceGuide.description;actor.voiceBasis=local.voiceGuide.basis;actor.guideOrigin=local.voiceGuide.origin;}
             if(local.language)actor.language=local.language;
             if(local.voiceTarget)actor.voiceTarget=local.voiceTarget;
+            if(cfg.engine==='fish' && roleFishTags(local).length)actor.fishTags=roleFishTags(local);
         }
         const {speaker,speakerId,currentThought,...source}={...fromTable,...fromHost};
         const archive={...speakerDossier(local?.dossier),...speakerDossier(source)};
@@ -497,10 +509,15 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
     const promptActors=candidates.map(({archive,...actor})=>actor);
     const sourceActors=promptActors.map(actor=>{
         if(actor.guideOrigin!=='auto')return actor;
-        const {voiceGuide,voiceBasis,voiceStyle,guideOrigin,...source}=actor;
+        const {voiceGuide,voiceBasis,voiceStyle,guideOrigin,fishTags,...source}=actor;
         return source;
     });
-    const cacheKey=runtime.archiveKey && 'plan-'+await readingHash([6,runtime.archiveKey,units,sourceActors,books,cfg.autoGuide,cfg.extractor,cfg.llmUrl,cfg.llmModel]);
+    const fingerprint=[6,runtime.archiveKey,units,sourceActors,books,cfg.autoGuide,cfg.extractor,cfg.llmUrl,cfg.llmModel];
+    fingerprint.push(cfg.engine || 'vox',cfg.voiceDefaults,'ready-tts-v1');
+    if(cfg.engine==='fish')fingerprint.push(cfg.maxChars);
+    const guidance=extractionOverride({...cfg,meeting:true}) || cfg.promptPreset?.extraction;
+    if(guidance)fingerprint.push(guidance);
+    const cacheKey=runtime.archiveKey && 'plan-'+await readingHash(fingerprint);
     const savedPlan=cacheKey && await runtime.library.record(cacheKey);
     let plan=savedPlan;
     signal.throwIfAborted();
@@ -515,6 +532,9 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
     const forReading=plan.map(row=>{
         const supplied=rows[row.anchor];
         const result={...row,language:supplied.language || row.language,tone:supplied.tone || row.tone};
+        const explicit=speechTts(supplied.tts,row.text,cfg.engine);
+        if(explicit)result.tts=explicit;
+        else if(supplied.tone)delete result.tts;
         if(savedPlan && row.voiceGuide){
             const actor=(row.speakerId && settings.profiles.find(p=>p.actorId===row.speakerId)) || findProfile(settings.profiles,row.speaker);
             if(actor?.voiceGuide)delete result.voiceGuide;
@@ -561,7 +581,10 @@ function audioQueue(runtime) {
                 profile.instructions,profile.language,profile.referenceText,profile.referenceAudio]);
             voiceKeys.set(identity,signature);
         }
-        return readingHash([signature,segment.text,segment.language,segment.tone]);
+        const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
+        const cue=fish?segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone)
+            : segment.tts?.instructions || naturalSpeechDirection(profile,segment.tone,settings.instructions,segment.language || profile.language);
+        return readingHash([signature,segment.text,segment.language,segment.tone,cue]);
     }
     async function load(segment,index) {
         const profile=voiceFor(segment,settings,cfg),hash=await identify(segment,profile);

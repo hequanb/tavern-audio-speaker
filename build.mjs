@@ -2,7 +2,7 @@ import {readFile,writeFile} from 'node:fs/promises';
 
 const files=['stored-zip.js','diagnostics.js','profile-transfer.js','index.js','reading-plan.js',
     'reading-library.js','reading-request.js','meeting-profiles.js','meeting-client.js','meeting-prompt.js',
-    'reading-guide.js','reading-settings.js','reading-session.js','story-pipeline.js','comfy-workflow.js',
+    'reading-guide.js','prompt-presets.js','reading-settings.js','reading-session.js','story-pipeline.js','comfy-workflow.js',
     'workflow-editor.js','voice-design.js','live-meeting.js','story-dom.js','story-reader.js'];
 const read=async path=>(await readFile(new URL(path,import.meta.url),'utf8')).replace(/\r\n/g,'\n');
 const version=JSON.parse(await read('manifest.json')).version;

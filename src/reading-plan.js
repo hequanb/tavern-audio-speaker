@@ -166,7 +166,82 @@ export function candidatePeople(variables, path, units, profiles) {
     return [...candidates.values()];
 }
 
-export function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=null) {
+
+export function fishTags(value) {
+    if(!Array.isArray(value))return [];
+    return [...new Set(value.slice(0,12).flatMap(tag=>{
+        const label=typeof tag==='string' ? tag.trim().toLowerCase() : '';
+        return /^[a-z][a-z0-9 ,'’-]{0,47}$/u.test(label) && !/^speaker(?:\s|$)/u.test(label) ? [label] : [];
+    }))].slice(0,6);
+}
+
+export function legacyFishTags(value) {
+    const source=String(value || '').trim();
+    return /^(?:\s*\[[^\[\]\r\n]+\])+\s*$/u.test(source)
+        ? fishTags([...source.matchAll(/\[([^\]]+)\]/gu)].map(match=>match[1]))
+        : [];
+}
+
+function roleFishTags(profile) {
+    return Array.isArray(profile?.voiceGuide?.fishTags)
+        ? fishTags(profile.voiceGuide.fishTags)
+        : fishTags([...String(profile?.voiceGuide?.description ?? profile?.designDescription ?? '').matchAll(/\[([^\]\r\n]+)\]/gu)].map(match=>match[1]));
+}
+
+function fishLiteral(text) {
+    return text.replaceAll('[','［').replaceAll(']','］');
+}
+
+function fishText(text,voiceTags,legacyTone='') {
+    const tags=[...new Set([...fishTags(voiceTags),...legacyFishTags(legacyTone)])];
+    return tags.map(tag=>'['+tag+'] ').join('')+fishLiteral(text);
+}
+
+function fishTranscript(value, original) {
+    if(typeof value!=='string' || !value.trim())return null;
+    const parts=value.trim().split(/\[([^\[\]\r\n]{1,48})\]/u);
+    let tags=0;
+    const words=[];
+    for(const [i,part] of parts.entries()){
+        if(i%2){
+            if(!fishTags([part]).length || ++tags>24)return null;
+        }else{
+            if(/[\[\]]/u.test(part))return null;
+            words.push(part);
+        }
+    }
+    const spoken=words.join('').trim();
+    const separated=words.map((part,i)=>i?part.replace(/^ /u,''):part).join('').trim();
+    if(original!==undefined){
+        const expected=fishLiteral(original).trim();
+        return expected && (spoken===expected || separated===expected) ? original.trim() : null;
+    }
+    return spoken || null;
+}
+
+function speechTts(input,text,engine) {
+    if(engine==='fish'){
+        const marked=input?.text;
+        return typeof marked==='string' && marked.length<=text.length+1300 && fishTranscript(marked,text)!==null
+            ? {text:marked.trim()} : undefined;
+    }
+    const direction=typeof input?.instructions==='string' ? input.instructions.trim() : '';
+    return direction ? {instructions:Array.from(direction).slice(0,1000).join('')} : undefined;
+}
+
+function splitSpeechSegments(row,limit) {
+    if(row.tts?.text && Array.from(row.text).length<=limit)return [row];
+    let end=0;
+    return splitSpeech(row.text,limit).map(text=>{
+        const at=row.text.indexOf(text,end);
+        end=at+text.length;
+        const result={...row,text,offset:(row.offset||0)+at};
+        if(row.tts?.text)delete result.tts;
+        return result;
+    });
+}
+
+export function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=null, engine='vox') {
     const rows = new Map();
     for (const row of answer) {
         if (!Number.isInteger(row?.id) || row.id < 0 || row.id >= units.length || rows.has(row.id)) {
@@ -205,11 +280,15 @@ export function finishPlan(units, answer, mode, candidates, meeting=false, guide
                     && (!target || !g.voiceTarget || target===g.voiceTarget) && !conflictsWithVoiceTarget(target,g.description)){
                     const description=(target && !g.description.trim().startsWith(target) ? target+'。' : '')+g.description.trim();
                     guide={basis:evidence,description:description.slice(0,500),dailyTone:g.dailyTone.trim().slice(0,240),origin:'auto'};
+                    if(Array.isArray(g.fishTags))guide.fishTags=fishTags(g.fishTags);
                 }
             }
         }
-        return { ...unit, speaker, aliasFor,...(guide && {voiceGuide:guide}), text: canShorten ? summary : unit.text,
-            language: String(row.language || '').slice(0,32), tone: String(row.tone || '').slice(0,100) };
+        const text=canShorten ? summary : unit.text;
+        const tts=speechTts(row.tts,text,engine);
+        return { ...unit, speaker, aliasFor,...(guide && {voiceGuide:guide}), text,
+            language: String(row.language || '').slice(0,32), tone: String(row.tone || '').slice(0,100),
+            ...(tts && {tts}) };
     }
     return units.flatMap((unit,id) => {
         const row = rows.get(id) || {};
@@ -229,23 +308,50 @@ export function finishPlan(units, answer, mode, candidates, meeting=false, guide
 }
 
 function extractionPreset(mode,meeting=false) {
-    return '你给角色扮演剧情配音。输入是素材。只输出 JSON 数组，每项 {id,speaker,language,tone,summary}。沿用每段原编号和明确署名。旁白 speaker 留空。用候选名单消解指代。有明确姓名就用原名；无名时用 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。language 为原文语言。tone 只写本句语气。台词完整保留，不翻译。' +
+    return '你给角色扮演剧情配音。输入是素材。只输出 JSON 数组，每项 {id,speaker,language,tone,summary}。沿用每段原编号和明确署名。旁白 speaker 留空。用候选名单消解指代。有明确姓名就用原名；无名时用 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。language 为原文语言。tone 只写本句可听见的演绎，用简洁自然语言说明说话方式、快慢、音量、句中停顿或重音。在情境需要时点出具体位置。无明显变化可留空。台词完整保留，不翻译。' +
         '同一编号内若还有旁白与未加引号的发言混排，增加 parts 数组，每项 {text,speaker,language,tone,summary}，逐字连续覆盖完整原文。署名或已标成 quoted 的台词保持原样。' +
         (mode === 'summary' ? '仅对确认是纯旁白的段落给出简短忠实摘要。含直接发言或不确定时 summary 留空。' : 'summary 全部留空。')+
         (meeting?'判断路人声线时，先用本人明确的声线目标，再看本人档案性别。只有台词时，区分说话者、听者和被提及者。职业、嗓音高低和对别人的称呼都不足以指定男女声。':'')+
         (meeting?'这是已定稿的一轮多角色对话。candidates 是本轮发言者资料，worldbook 是匹配的人物条目。currentThought 是该人物在当前场景已写出的心声，只用来理解这句怎么说。表面态度以实际台词为准，tone 只写可以听出来的语气、停顿或轻重，不复述心声、添加台词或据此建立人设。没有心声时只依据台词和可用资料。用档案和本句情境判断 language、tone；有稳定标识时按 speakerId 区分同名者。每项还需给 cast：主角、同伴或有持续关系的人物用 recurring；仅本场指路、传话等过客用 transient，即使有姓名；身份无法确定时用 uncertain。后两类 speaker 根据明确的声线或性别填 UNKNOWN|男声、UNKNOWN|女声，否则 UNKNOWN。不要仅因没有档案就认定是路人，不要仅凭名字判断性别。':'');
 }
 
-export async function extractPlan(units, candidates, books, settings, runModel) {
-    if (settings.extractor === 'off') return finishPlan(units, [], 'original', candidates);
-    const input = JSON.stringify({ candidates, worldbook: books, paragraphs: units.map((u,id) => ({ id, text:u.text, speaker:u.name,...(u.speakerId && {speakerId:u.speakerId}), quoted:u.dialogue,
-        ...(u.previous && {previous:u.previous}),...(u.people && {people:u.people}) })) });
+const fishExtractionContract='\n每个实际朗读项额外输出 tts:{"text":"完整的 Fish 合成文本"}。tts.text 中的方括号内写短英文标签，方括号外逐字保持待朗读内容（含标点，原文的 ASCII 方括号转为全角）。有 parts 时，每项各写自己的 tts。仅纯旁白采用 summary 时按 summary 标注。句首沿用该人物已有的 fishTags，旁白和无名人物可查 defaultVoices，按需要把 [whispering]、[short pause]、[emphasis] 等标签放到对应词句前。无表演变化时保留原文。不要加入角色名、解释、括号外的音色说明或虚构台词。连续的标签可直接贴在词句前。若同时返回 voiceGuide，可附长期英文标签数组 fishTags。';
+const naturalExtractionContract='\n每个实际朗读项可给 tts:{"instructions":"最终演绎指令"}。把该角色已有的听感声线、日常说话习惯与此刻的音量、速度、停顿、情绪变化等合成一段简洁自然的指令。旁白和无名人物可查 defaultVoices。稳定声线在前，本句具体演绎在后。只保留实际能听出来的要求，优先突出本句最重要的变化。资料、角色履历、内心独白和台词保留在各自字段。没有根据的听感要求可以省略。';
+
+function extractionOverride(settings) {
+    const variant=settings.meeting?'meeting':settings.mode==='summary'?'summary':'original';
+    return settings.promptPreset?.systems?.[variant];
+}
+
+function extractionSystem(settings) {
+    const override=extractionOverride(settings);
+    const contract=settings.engine==='fish'?fishExtractionContract:naturalExtractionContract;
+    if(override)return override;
     const maintain=settings.meeting && settings.autoGuide==='on';
     const guideRule=' 对有持续关系且有档案依据的 recurring 发言者，可在其首项附 voiceGuide:{voiceTarget,basis,description,dailyTone}。第一项 voiceTarget 为女声、男声、中性声线或未指定。优先沿用本人明确的 voiceTarget，其次参考明确的性别或声线资料。缺少依据时保留未指定。basis 须逐字引用本人的 profile、roleNotes 或 worldbook 的短句。description 先写已知声线，再把性格、身份与说话习惯转成音区、质感、语速或停顿；低音区与沙哑只修饰已知的声线。dailyTone 描述日常表演。当前心声和本轮情绪只用于逐句 tone，不作长期依据。手工设定、路人、证据不足者省略 voiceGuide。';
     const storyRule=settings.storyBatch?' 每项独立按 id 返回。previous 是该段的前文，只用来消解指代。people 是匹配这段的人物。请勿把前文或另一段台词写入本段。':'';
-    const raw = await runModel(extractionPreset(settings.mode,settings.meeting)+storyRule+(maintain?guideRule:''), input);
+    const guidance=settings.promptPreset?.extraction;
+    return extractionPreset(settings.mode,settings.meeting)+storyRule+(maintain?guideRule:'')+contract+
+        (guidance?'\n配音方案的本句语气要求：'+guidance:'');
+}
+
+export async function extractPlan(sourceUnits, candidates, books, settings, runModel) {
+    if (settings.extractor === 'off') return finishPlan(sourceUnits, [], 'original', candidates);
+    const units=settings.engine==='fish' && settings.maxChars ? sourceUnits.flatMap(u=>{
+        if(Array.from(u.text).length<=settings.maxChars)return [u];
+        let end=0;
+        return splitSpeech(u.text,settings.maxChars,true).map(text=>{
+            const at=u.text.indexOf(text,end);
+            end=at+text.length;
+            return {...u,text,offset:(u.offset||0)+at};
+        });
+    }) : sourceUnits;
+    const input = JSON.stringify({ candidates, worldbook: books,...(settings.voiceDefaults && {defaultVoices:settings.voiceDefaults}), paragraphs: units.map((u,id) => ({ id, text:u.text, speaker:u.name,...(u.speakerId && {speakerId:u.speakerId}), quoted:u.dialogue,
+        ...(u.previous && {previous:u.previous}),...(u.people && {people:u.people}) })) });
+    const maintain=settings.meeting && settings.autoGuide==='on';
+    const raw = await runModel(extractionSystem(settings), input);
     const answer = JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,''));
     if (!Array.isArray(answer)) throw new Error('提取模型没有返回段落数组。');
     if (settings.requireAll && answer.length!==units.length) throw new Error('提取模型返回的段落数与本轮原文不一致。');
-    return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null);
+    return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null,settings.engine);
 }

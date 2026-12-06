@@ -16,7 +16,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         return people[0]?.archive;
     },()=>design.refreshDirection(),{key,stopAudio(){stop();stopPreview();}});
     const workflowEditor=attachWorkflowEditor(panel,getContext,()=>{stop();stopPreview();refreshProfiles(true);},workflows);
-    const design=attachVoiceDesign(panel,{settings,config:configPanel.config,getContext,key,saveEditedProfile,draftGuide,
+    const design=attachVoiceDesign(panel,{settings,config:configPanel.config,getContext,key,saveEditedProfile,draftGuide,workflows,
         character:profileFields,
         stopAudio(){stop();stopPreview();}});
     const style=page.createElement('style');
@@ -93,8 +93,9 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
                 if(voiceGuide &&
                     (!existing.instructions || existing.voiceGuide?.origin==='auto') && existing.voiceGuide?.origin!=='manual'){
                     if(existing.instructions!==voiceGuide.dailyTone || existing.voiceGuide?.basis!==voiceGuide.basis ||
-                        existing.voiceGuide?.description!==voiceGuide.description || existing.voiceGuide?.dailyTone!==voiceGuide.dailyTone)
-                        Object.assign(changes,{voiceGuide,instructions:voiceGuide.dailyTone});
+                        existing.voiceGuide?.description!==voiceGuide.description || existing.voiceGuide?.dailyTone!==voiceGuide.dailyTone ||
+                        (voiceGuide.fishTags && JSON.stringify(existing.voiceGuide?.fishTags)!==JSON.stringify(voiceGuide.fishTags)))
+                        Object.assign(changes,{voiceGuide:{...existing.voiceGuide,...voiceGuide},instructions:voiceGuide.dailyTone});
                 }
                 if(Object.keys(changes).length){
                     const peers=list.includes(existing)?list:added;
@@ -116,8 +117,8 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             return settings().profiles;
         }
     }
-    async function draftGuide({name,speakerId,character,targetVoice,basis,description,dailyTone,signal,previewOnly,onInputs}){
-        const cfg=configPanel.config(), ctx=getContext();
+    async function draftGuide({name,speakerId,character,targetVoice,basis,description,dailyTone,fishTags,sampleText,signal,previewOnly,onInputs,designConfig}){
+        const cfg=designConfig || configPanel.config(), ctx=getContext();
         if(!previewOnly && cfg.extractor==='off')throw new Error('请在「人物与语气提取」启用并配置插件的文本模型。');
         const rows=[{name,...(speakerId && {speakerId})}];
         const floor=(ctx.chat||[]).findLastIndex(m=>m && !m.is_user && !m.is_system);
@@ -126,12 +127,12 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         const profile={...candidates[0]?.archive,...character.dossier,...(character.gender && {gender:character.gender}),
             ...(character.personalityOverride && {personality:character.personalityOverride})};
         const inputs={targetVoice:targetVoice || '未指定',name,...(speakerId && {speakerId}),profile,roleNotes:character.roleNotes,basis,
-            description,dailyTone,language:character.language,books:books.map(({name,text})=>({name,text}))};
+            description,dailyTone,...(cfg.engine==='fish' && {fishTags,sampleText}),language:character.language,books:books.map(({name,text})=>({name,text}))};
         onInputs(inputs);
         if(previewOnly)return;
-        const raw=await readingModel(cfg,configPanel.secret,voiceDraftPreset,JSON.stringify(inputs),signal);
+        const raw=await readingModel(cfg,configPanel.secret,voiceDraftSystem(cfg),JSON.stringify(inputs),signal);
         signal.throwIfAborted();
-        const g=parseVoiceDraft(raw,inputs);
+        const g=parseVoiceDraft(raw,inputs,cfg.engine);
         const source=basis || [character.roleNotes,profile.speechStyle,profile.personality,profile.background || profile.identity,books[0]?.text].filter(Boolean).join('；').slice(0,800);
         return {...g,basis:source};
     }

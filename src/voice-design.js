@@ -1,7 +1,15 @@
 // A design request creates a new voice without sending an existing reference.
 // The ordinary speech request consumes the chosen sample on subsequent lines.
 function voiceDesignTemplate(settings, cfg) {
-    if(settings.transport==='comfy')return (workflowHas(cfg.speechWorkflow,'reference') || wholeWorkflowReferences(cfg.roundWorkflow)) && cfg.designWorkflow || '';
+    if(settings.transport==='comfy'){
+        if(!workflowHas(cfg.speechWorkflow,'reference') && !wholeWorkflowReferences(cfg.roundWorkflow))return '';
+        if(ttsEngine(settings,cfg)==='fish'){
+            const flow=cfg.designWorkflow;
+            if(flow?.output && Object.values(reachableWorkflow(flow)).some(n=>n.class_type==='FishS2TTS'))return {...flow,fishSample:true};
+            return fishSampleWorkflow(settings,cfg) || '';
+        }
+        return cfg.designWorkflow || '';
+    }
     if (!acceptsVoiceReference(settings, cfg)) return '';
     if (cfg.designTemplate) return cfg.designTemplate;
     if (cfg.template || !isLocalVoxCPM(settings)) return '';
@@ -27,7 +35,7 @@ const voiceTargetCues={
     中性声线:/中性(?:的)?(?:声|嗓|音)|androgynous/iu
 };
 
-function parseVoiceDraft(raw,inputs){
+function parseVoiceDraft(raw,inputs,engine='vox'){
     const g=JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,''));
     if(typeof g?.description!=='string' || !g.description.trim() || typeof g.dailyTone!=='string' || !g.dailyTone.trim())
         throw new Error('模型没有给出声音描述和日常语气，请重新起草。');
@@ -41,7 +49,7 @@ function parseVoiceDraft(raw,inputs){
         (described && described!==target) || conflictsWithVoiceTarget(target,description)));
     const prefix=target && !voiceConflict && !voiceTargetCues[target].test(description) ? target+'。' : '';
     return {voiceTarget:target,description:(prefix+description).slice(0,500),
-        dailyTone:g.dailyTone.trim().slice(0,240),voiceConflict};
+        dailyTone:g.dailyTone.trim().slice(0,240),voiceConflict,...(engine==='fish' && {fishTags:fishTags(g.fishTags),tts:speechTts(g.tts,inputs.sampleText || '',engine)})};
 }
 
 function voiceDesignDirection(character,description,dailyTone,presetId) {
@@ -50,27 +58,63 @@ function voiceDesignDirection(character,description,dailyTone,presetId) {
     const target=designVoiceTarget(character,presetId);
     const missingTarget=target && !voiceTargetCues[target].test(description) ? target : '';
     const voice=[missingTarget,description.trim()].filter(Boolean).join('，');
-    const lines=[];
-    const add=(label,value,limit)=>{if(value?.trim())lines.push(label+'：'+value.trim().replace(/\s+/gu,' ').slice(0,limit));};
-    add('声音描述',voice,260);add('日常语气',dailyTone,140);add('性格',facts.personality,180);
-    for(const key of ['voice','speechStyle','accent','catchphrase','language','age'])add(dossierLabels[key],facts[key],80);
-    add('补充角色设定',character.roleNotes,200);
-    for(const key of ['identity','occupation','species','origin','relationship','addressTerms','background','history','appearance'])add(dossierLabels[key],facts[key],120);
-    if(!target)add('角色性别',facts.gender,80);
-    return Array.from(lines.join('\n')).slice(0,1450).join('');
+    if(!voice && !dailyTone.trim())return '';
+    return naturalSpeechDirection({voiceGuide:{description:voice,dailyTone}},'','',facts.language);
 }
 
-function attachVoiceDesign(panel, {settings, config, getContext, key, saveEditedProfile, stopAudio, draftGuide, character}) {
+const designModelNames={fish:'Fish S2-Pro FP8',vox:'VoxCPM2'};
+
+function localDesignEndpoint(value) {
+    const url=new URL(checkedHttp(value));
+    if(!['localhost','127.0.0.1','[::1]'].includes(url.hostname))
+        throw new Error('试音模型请填写本机地址。');
+    if(url.search || url.hash)throw new Error('本机试音地址请去掉查询参数和片段。');
+    return url;
+}
+
+function rememberedDesignConnection(settings,choice) {
+    for(const saved of [settings,settings.ttsConnections?.[choice]]){
+        if(!saved?.endpoint)continue;
+        try{localDesignEndpoint(saved.endpoint);}catch{continue;}
+        const selected={...settings,...saved,engineMode:saved.engineMode || 'auto',ttsScheme:choice};
+        const service=settings.reader?.services?.[voiceService(selected)] || {};
+        const nodes=Object.values(service.designWorkflow?.graph || service.speechWorkflow?.graph || {});
+        const vox=/vox[\s._-]*cpm/iu.test(saved.model) || nodes.some(node=>/VoxCPM/u.test(node.class_type));
+        if(choice==='vox' ? vox : ttsEngine(selected,service)==='fish')return saved;
+    }
+    return null;
+}
+
+function designConnection(settings,choice,address,workflows) {
+    const remembered=rememberedDesignConnection(settings,choice);
+    const target=address || remembered?.endpoint;
+    if(!target)throw new Error('填写 '+designModelNames[choice]+' 的本机 ComfyUI 地址即可试音。');
+    const url=localDesignEndpoint(target);
+    const transport=remembered?.endpoint===target ? remembered.transport : /\/audio\/speech\/?$/iu.test(url.pathname) ? 'speech' : 'comfy';
+    const endpoint=transport==='comfy' ? comfyServer(url.href) : speechEndpoint(url.href);
+    const same=endpoint===remembered?.endpoint;
+    const selected={...settings,...(same && remembered),transport,endpoint,
+        model:same?remembered.model:designModelNames[choice],engineMode:choice,ttsScheme:choice};
+    // Fill missing workflows for this preview without changing either saved connection.
+    return transport==='comfy'?{...selected,...builtinWorkflowSettings(settings,selected,workflows)}:selected;
+}
+
+function attachVoiceDesign(panel, {settings, config, getContext, key, saveEditedProfile, stopAudio, draftGuide, character, workflows}) {
     const field = name => panel.querySelector('[data-field="'+name+'"]');
     const editor = field('edit'), name = field('name'), text = field('sampleText'), daily=field('instructions');
     const doc = panel.ownerDocument;
     const section = doc.createElement('fieldset');
-    section.innerHTML = '<legend>设计角色声音</legend><p data-design="help"></p>'
+    section.innerHTML = '<legend>设计角色声音</legend>'
+        + '<label>试音模型<select data-design="model" class="text_pole"><option value="follow">跟随朗读模型</option><option value="fish">本机 Fish S2-Pro FP8</option><option value="vox">本机 VoxCPM2</option></select></label>'
+        + '<label data-design="addressRow" hidden>试音服务地址<input data-design="address" class="text_pole" type="url" placeholder="http://127.0.0.1:8189"><small>留空沿用该模型已保存的地址。这里的模型与地址用于角色试音。</small></label>'
+        + '<p data-design="help" role="status"></p>'
         + '<label>长期配音依据<textarea data-design="basis" rows="2" maxlength="1200" class="text_pole" placeholder="例如：常年行医，习惯低声解释。可写自己的要求或人物档案摘录。"></textarea></label>'
         + '<p class="aistudio-reading-hint">配音依据供文本 LLM 起草，并随角色保存。「自动」可以起草，也可以直接生成样音。已有明确声线时会沿用，也可以直接用手写的声音描述来试听。</p>'
-        + '<details><summary>查看文本 LLM 的资料和默认预设</summary><button data-design="inspect" type="button" class="menu_button">预览本角色的 LLM 资料</button><pre data-design="material" style="white-space:pre-wrap"></pre><pre data-design="preset" style="white-space:pre-wrap"></pre></details>'
+        + '<details><summary>查看文本 LLM 的资料和当前提示词</summary><button data-design="inspect" type="button" class="menu_button">预览本角色的 LLM 资料</button><pre data-design="material" style="white-space:pre-wrap"></pre><pre data-design="preset" style="white-space:pre-wrap"></pre></details>'
         + '<button type="button" class="menu_button" data-design="draft">请文本 LLM 起草声线与日常语气</button>'
         + '<label>声音描述<textarea data-design="description" rows="2" class="text_pole" placeholder="例如：年轻女药师，声音清亮偏低，咬字轻柔从容"></textarea></label>'
+        + '<label data-design="fishRow" hidden>Fish 声音标签<textarea data-design="fishTags" rows="2" class="text_pole" placeholder="young adult male voice, nasal, raspy"></textarea><small>用英文逗号或换行分开。保存后用于 Fish 试音和这个角色的朗读。</small></label>'
+        + '<label data-design="fishSampleRow" hidden>Fish 试音文本<textarea data-design="fishSample" rows="3" class="text_pole" placeholder="[raspy] 别开门。[short pause] 楼下有人。"></textarea><small>可直接编辑发送给 Fish 的内容。留空时使用当前标签和上方试听台词。</small></label>'
         + '<button type="button" class="menu_button" data-design="guideSave">保存角色配音设定</button>'
         + '<details><summary>查看本次实际发送的声音设计指令</summary><pre data-design="direction" style="white-space:pre-wrap"></pre></details>'
         + '<div class="aistudio-tts-actions"><button type="button" class="menu_button" data-design="generate">生成并试听</button>'
@@ -78,14 +122,71 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         + '<audio data-design="audio" controls hidden></audio><p data-design="status" role="status"></p>';
     field('samplePlayback').after(section);
     const ui = Object.fromEntries([...section.querySelectorAll('[data-design]')].map(el=>[el.dataset.design,el]));
-    ui.preset.textContent=voiceDraftPreset;
-    const template = () => voiceDesignTemplate(settings(), config());
-    let presetId='';
-    const direction = () => voiceDesignDirection(character.characterDraft(),ui.description.value,daily.value,presetId);
+    const selectedChoice=settings().voiceDesign?.choice;
+    ui.model.value=Object.hasOwn(designModelNames,selectedChoice)?selectedChoice:'follow';
+    const addressDrafts={...settings().voiceDesign?.addresses};
+    ui.address.value=addressDrafts[ui.model.value] || '';
+    function previewConnection(){
+        const current=settings(),choice=ui.model.value;
+        if(choice==='follow'){
+            const cfg=config();
+            return {current,cfg,recipe:voiceDesignTemplate(current,cfg)};
+        }
+        try{
+            const selected=designConnection(current,choice,ui.address.value.trim(),workflows);
+            const cfg=readerConfig(getContext(),selected);
+            return {current:selected,cfg,recipe:voiceDesignTemplate(selected,cfg)};
+        }catch(error){
+            const cfg={...config(),engine:choice,promptPreset:activePromptPreset(current,choice)};
+            return {cfg,error:error.message};
+        }
+    }
+    function persistChoice(){
+        writeSettings(getContext(),{voiceDesign:{choice:ui.model.value,addresses:{...settings().voiceDesign?.addresses,...addressDrafts}}});
+    }
+    ui.model.onchange=()=>{
+        ui.address.value=addressDrafts[ui.model.value] || '';
+        persistChoice();
+        clear();
+    };
+    ui.address.oninput=clear;
+    ui.address.onchange=()=>{
+        const value=ui.address.value.trim();
+        if(value){
+            try{localDesignEndpoint(value);}catch{return;}
+        }
+        addressDrafts[ui.model.value]=value;
+        persistChoice();
+        clear();
+    };
+    let presetId='',loadedTags, initialTags='';
+    const editedTags=()=>legacyFishTags(ui.fishTags.value).length ? legacyFishTags(ui.fishTags.value) : fishTags(ui.fishTags.value.split(/[,，\r\n]+/u));
+    const direction=({recipe,cfg}=previewConnection())=>{
+        const facts=character.characterDraft();
+        if(cfg.engine==='fish' || recipe?.fishSample)return ui.fishSample.value.trim() || fishText(text.value.trim(),editedTags());
+        return voiceDesignDirection(facts,ui.description.value,daily.value,presetId);
+    };
     function refreshDirection(){ui.direction.textContent=direction() || '填写人物设定或声音描述后，这里将显示发给声音设计工作流的指令。';}
-    const identity = () => JSON.stringify([profileScope(getContext()), editor.value, name.value.trim(),
-        voiceService(settings()), template(), direction(), text.value.trim()]);
+    const identity = () => {
+        const preview=previewConnection();
+        return JSON.stringify([profileScope(getContext()),editor.value,name.value.trim(),ui.model.value,ui.address.value,
+            preview.current && voiceService(preview.current),preview.recipe,direction(preview),text.value.trim()]);
+    };
     let pending, writing, sample, objectUrl;
+    function showDesignConnection() {
+        const {current,cfg,recipe,error}=previewConnection();
+        ui.generate.disabled=!recipe;
+        ui.fishRow.hidden=ui.fishSampleRow.hidden=cfg.engine!=='fish' && !recipe?.fishSample;
+        ui.addressRow.hidden=ui.model.value==='follow';
+        if(!ui.addressRow.hidden)ui.address.placeholder=rememberedDesignConnection(settings(),ui.model.value)?.endpoint || 'http://127.0.0.1:8189';
+        ui.preset.textContent=voiceDraftSystem(cfg);
+        if(error){ui.help.textContent=error;return;}
+        const service='样音由 '+current.model+'（'+current.endpoint+'）生成。';
+        if(recipe?.fishSample)ui.help.textContent=service+'Fish 会按声音标签试做一条样音。试听满意后，可以保存为角色参考音。';
+        else if(recipe)ui.help.textContent=service+'可展开下方预览核对声音描述和演绎指令。';
+        else if(cfg.engine==='fish')ui.help.textContent=service+'内置 Fish 工作流用于参考音克隆。可上传参考音，再点「试听当前音色」。';
+        else ui.help.textContent=service+'生成样音需要当前连接提供声音设计工作流和参考录音朗读能力。';
+    }
     function clear() {
         writing?.abort();writing=undefined;ui.draft.disabled=false;
         pending?.abort();
@@ -97,7 +198,7 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         if (objectUrl) URL.revokeObjectURL(objectUrl);
         objectUrl = undefined;
         ui.save.disabled = true;
-        ui.generate.disabled = !template();
+        showDesignConnection();
         ui.status.textContent = '';
         ui.material.textContent='';
         refreshDirection();
@@ -107,15 +208,18 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         presetId=profile?.presetId || '';
         ui.basis.value=profile?.voiceGuide?.basis||'';
         ui.description.value = profile?.voiceGuide?.description ?? binding?.designDescription ?? '';
+        loadedTags=profile?.voiceGuide?.fishTags;
+        ui.fishTags.value=initialTags=roleFishTags(profile).join(', ');
+        ui.fishSample.value='';
         clear();
-        ui.help.textContent = ui.generate.disabled
-            ? '仍可维护文字设定。要生成样音，可导入设计工作流并在朗读工作流中绑定参考音，或选用本机 VoxCPM2 配音适配器。'
-            : '用声音描述、日常语气和人物设定指导试听台词的演绎。可展开下方预览核对发给 TTS 的指令。';
     }
-    const inputs=[name,text,daily,ui.description,ui.basis,...character.characterInputs];
+    const inputs=[name,text,daily,ui.description,ui.basis,ui.fishTags,ui.fishSample,...character.characterInputs];
+    const clearPreparedSample=()=>{ui.fishSample.value='';refreshDirection();};
     for (const input of inputs) input.addEventListener('input',clear);
+    for (const input of [text,ui.fishTags])input.addEventListener('input',clearPreparedSample);
     async function requestGuide(previewOnly){
         clear();
+        const {cfg}=previewConnection();
         if(!name.value.trim()){ui.status.textContent='请先选择角色或填写新角色名。';return;}
         const task=new AbortController();writing=task;ui.draft.disabled=true;
         ui.status.textContent=previewOnly?'正在整理角色资料…':'正在用已配置的文本模型起草…';
@@ -124,14 +228,17 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
             task.signal.throwIfAborted();
             const targetVoice=designVoiceTarget(profile,presetId);
             const g=await draftGuide({name:name.value.trim(),speakerId:profile.actorId,character:profile,targetVoice,
-                basis:ui.basis.value.trim(),description:ui.description.value.trim(),dailyTone:daily.value.trim(),signal:task.signal,previewOnly,
+                basis:ui.basis.value.trim(),description:ui.description.value.trim(),dailyTone:daily.value.trim(),fishTags:editedTags(),sampleText:text.value.trim(),signal:task.signal,previewOnly,designConfig:cfg,
                 onInputs:inputs=>{if(writing===task)ui.material.textContent=JSON.stringify(inputs,null,2);}});
             if(writing!==task || !panel.isConnected || target!==identity())return;
             if(previewOnly){ui.status.textContent='已显示本次起草会发送的角色资料。';return;}
             if(!targetVoice && g.voiceTarget)character.setVoiceTarget(g.voiceTarget);
-            ui.description.value=g.description;daily.value=g.dailyTone;ui.basis.value=g.basis;refreshDirection();
+            ui.description.value=g.description;daily.value=g.dailyTone;ui.basis.value=g.basis;
+            if(g.fishTags){ui.fishTags.value=g.fishTags.join(', ');ui.fishSample.value=g.tts?.text || '';}
+            refreshDirection();
             const label=g.voiceTarget ? (targetVoice?'目标声线：':'建议声线：')+g.voiceTarget+'。' : '';
             ui.status.textContent=label+'已填入声音描述和日常语气。'+
+                (g.fishTags ? (g.fishTags.length?'已填入 Fish 声音标签。':'可手动补充 Fish 声音标签。') : '')+
                 (g.voiceConflict?'草稿里的声线有出入，请试听前核对。':'可修改后保存。');
         }catch(e){if(writing===task)ui.status.textContent=e.message;}
         finally{if(writing===task){writing=undefined;ui.draft.disabled=false;}}
@@ -143,10 +250,15 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
     };
     ui.generate.onclick = async () => {
         clear();
-        const current = settings(), recipe = template(), description = ui.description.value.trim(), line = text.value.trim();
-        if (!recipe) return;
-        if (!name.value.trim() || !line) {
-            ui.status.textContent = '请先填写角色名和试听台词。';
+        const preview=previewConnection();
+        const {current,cfg,recipe}=preview;
+        if(!recipe)return;
+        const description=ui.description.value.trim(),line=text.value.trim();
+        const fish=cfg.engine==='fish' || recipe.fishSample;
+        const instruction=direction(preview);
+        const spoken=fish?(fishTranscript(instruction,line) || fishTranscript(instruction)):line;
+        if (!name.value.trim() || !spoken) {
+            ui.status.textContent = fish?'请填写角色名和可朗读的试音文本，标签使用简短英文方括号。':'请先填写角色名和试听台词。';
             return;
         }
         stopAudio();
@@ -158,16 +270,17 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         try {
             await character.readCharacter();
             task.signal.throwIfAborted();
-            const target=identity(),instruction=direction();
-            if(!instruction)throw new Error('请填写声音描述或补充角色设定，也可先从人物档案起草声线。');
+            const target=identity();
+            if(!instruction)throw new Error('请填写声音描述或日常语气，也可先请文本 LLM 从人物档案起草。');
             const token = await key(current);
             task.signal.throwIfAborted();
             const blob = await traceDiagnostic('voice.design',()=>current.transport==='comfy' ?
-                callComfyWorkflow(recipe,{settings:current,text:line,tone:instruction,key:token,signal:task.signal,design:true}) :
-                templateRequest(recipe,current,{text:line,tone:instruction},null,token,task.signal));
+                callComfyWorkflow(recipe,{settings:current,text:fish?instruction:line,
+                    tone:fish?'':instruction,key:token,signal:task.signal,design:true}) :
+                templateRequest(recipe,current,{text:fish?instruction:line,tone:fish?'':instruction},null,token,task.signal));
             if (pending !== task || identity() !== target || !panel.isConnected) return;
             if (blob.size > 9*1024*1024) throw new Error('样音超过 9 MB，请缩短试听台词。');
-            sample = {blob,target,description,line};
+            sample = {blob,target,description,line:spoken};
             objectUrl = URL.createObjectURL(blob);
             ui.audio.src = objectUrl;
             ui.audio.hidden = false;
@@ -179,7 +292,7 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
                 (isLocalVoxCPM(current) && error.message.includes('404') ? '本机节点没有声音设计接口。请更新配套适配器并重启 ComfyUI。' : error.message);
         } finally {
             clearTimeout(timer);
-            if (pending === task) {pending=undefined;ui.generate.disabled=!template();}
+            if (pending === task) {pending=undefined;showDesignConnection();}
         }
     };
     ui.save.onclick = async () => {
@@ -198,18 +311,20 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
             const binding = {voice:'', referenceText:chosen.line, referenceAudio, referenceType:chosen.blob.type,
                 referenceName:name.value.trim()+' · 设计样音', designDescription:chosen.description};
             if (await saveEditedProfile({binding,isCurrent})) {
-                ui.status.textContent='已保存「'+binding.referenceName+'」。下次商议会使用这段参考音。';
+                ui.status.textContent='已保存「'+binding.referenceName+'」。支持参考录音的朗读模型可直接使用这段声音。';
             } else if (isCurrent()) ui.status.textContent=field('status').textContent;
         } catch (error) {if (isCurrent()) ui.status.textContent=error.message;}
         finally {if (isCurrent()) ui.save.disabled=false;}
     };
     editProfile(null);
-    return {editProfile,refreshDirection,guide:()=>({basis:ui.basis.value.trim(),description:ui.description.value.trim()}), pause(){
+    return {editProfile,refreshDirection,guide:()=>({basis:ui.basis.value.trim(),description:ui.description.value.trim(),
+        ...((loadedTags || ui.fishTags.value!==initialTags) && {fishTags:editedTags()})}), pause(){
         if (pending) clear();
         else ui.audio.pause();
     }, dispose(){
         clear();
         for (const input of inputs) input.removeEventListener('input',clear);
+        for (const input of [text,ui.fishTags])input.removeEventListener('input',clearPreparedSample);
         section.remove();
     }};
 }

@@ -34,7 +34,7 @@ async function sendTemplateRequest(config, settings, segment, profile, key, sign
     const t = JSON.parse(config);
     const vars = {
         'config.model':settings.model, 'segment.text':segment.text, 'segment.language':segment.language || profile?.language || '',
-        'segment.tone':segment.tone || profile?.instructions || settings.instructions || '', 'voice.value':profile?.voice || settings.voice,
+        'segment.tone':segment.tone ?? naturalSpeechDirection(profile,'',settings.instructions), 'voice.value':profile?.voice || settings.voice,
         'voice.referenceAudio':profile?.referenceAudio || '', 'voice.referenceText':profile?.referenceText || ''
     };
     for (const [k,v] of Object.entries(t.params || {})) vars['param.'+k] = v;

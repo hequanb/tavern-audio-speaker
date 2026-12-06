@@ -4,13 +4,22 @@ const readerDefaults = {
     actorPath:'', books:'', template:'', designTemplate:'', autoGuide:'off', line:50, allowDefault:true
 };
 
-function readerConfig(context) {
-    const settings = readSettings(context);
+function readerConfig(context,settings=readSettings(context)) {
     const config = settings.reader || {};
     const card = context.characters?.[context.characterId]?.avatar || context.name2 || '';
     const reading = { ...readerDefaults, ...config.general, ...config.cards?.[card],
         ...config.services?.[voiceService(settings)] };
     reading.extractor=reading.extractor==='off' ? 'off' : 'http';
+    if(settings.transport==='comfy')for(const slot of ['speechWorkflow','roundWorkflow']){
+        if(reading[slot])reading[slot]=withFishChineseDefault(reading[slot],slot);
+    }
+    reading.engine=ttsEngine(settings,reading);
+    reading.promptPreset=activePromptPreset(settings,reading.engine);
+    reading.voiceDefaults=Object.fromEntries(voicePresets.map(preset=>{
+        const profile=resolveVoicePreset(settings,preset,reading);
+        return [preset.tag || '旁白',{voiceGuide:profile.voiceGuide?.description || '',voiceStyle:profile.instructions,
+            ...(reading.engine==='fish' && {fishTags:roleFishTags(profile)})}];
+    }));
     return reading;
 }
 
@@ -148,12 +157,7 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
             if(modelRequest===active){modelRequest=undefined;getModels.disabled=false;}
         }
     }
-    const promptGuide=readerGroup(group,'查看内置的人物与语气提取提示词');
-    readerNote(promptGuide,'插件会把对应提示词、要读的原话和人物资料交给文本模型。商议专用版还会区分同伴和临时路人。');
-    for(const [mode,title,meeting] of [['original','商议发言者档案版',true],['original','正文原文版'],['summary','正文旁白摘要版']]){
-        const variant=readerGroup(promptGuide,title);
-        readerNote(variant,extractionPreset(mode,meeting));
-    }
+    const reloadPromptPresets=attachPromptPresets(readerGroup(details,'文本 LLM 提示词预设'),getContext,stop);
     group=readerGroup(details,'人物资料与别名（可选）');
     field('actorPath','本卡人物表字段路径');
     readerNote(group,'例如 stat_data.cast。填写当前角色卡的人物表路径，层级之间用英文点。留空会跳过人物表。');
@@ -250,7 +254,7 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
         const c=cfg();
         pathRevision++;pathResult.textContent='';savedStatus.textContent='';
         for(const [k,v] of Object.entries(c)) if(fields[k]) fields[k].value=String(v);
-        syncEndpoint();showExtractionApi();
+        syncEndpoint();showExtractionApi();reloadPromptPresets();
     }
     const save=button('保存朗读设置',async()=>{
         const ctx=getContext(), settings=readSettings(ctx), reader=settings.reader||{};

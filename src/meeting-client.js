@@ -143,11 +143,13 @@ export function openMeetingTTS(host, {onStatus=()=>{},readProfiles}={}) {
                 rows.some(r=>typeof r?.text!=='string' || !r.text.trim() || (processing!=='extract' && (typeof r.speaker!=='string'||!r.speaker.trim())))){
                 throw new TypeError('需要有效的轮次编号和非空发言，直接配音还需提供署名。');
             }
-            const speech=rows.map(({speaker,speakerId,text,language,tone})=>({
+            const speech=rows.map(({speaker,speakerId,text,language,tone,tts})=>({
                 speaker,text,
                 ...(typeof speakerId==='string' && {speakerId}),
                 ...(typeof language==='string' && {language}),
-                ...(typeof tone==='string' && {tone})
+                ...(typeof tone==='string' && {tone}),
+                ...(tts && {tts:{...(typeof tts.text==='string' && {text:tts.text.slice(0,text.length+1300)}),
+                    ...(typeof tts.instructions==='string' && {instructions:tts.instructions.slice(0,1000)})}})
             }));
             if(archiveId!==undefined && (typeof archiveId!=='string' || !archiveId || archiveId.length>200))throw new TypeError('存档轮次编号无效。');
             if(resume)resumes.set(roundId,{length:speech.length,autoplay,wholeRound});
