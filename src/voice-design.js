@@ -122,6 +122,7 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         + '<audio data-design="audio" controls hidden></audio><p data-design="status" role="status"></p>';
     field('samplePlayback').after(section);
     const ui = Object.fromEntries([...section.querySelectorAll('[data-design]')].map(el=>[el.dataset.design,el]));
+    ui.description.parentElement.after(daily.parentElement);
     const selectedChoice=settings().voiceDesign?.choice;
     ui.model.value=Object.hasOwn(designModelNames,selectedChoice)?selectedChoice:'follow';
     const addressDrafts={...settings().voiceDesign?.addresses};
