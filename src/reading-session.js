@@ -6,7 +6,7 @@ function bindVoice(profile) {
 function acceptsVoiceReference(settings, cfg) {
     if(settings.transport==='comfy'){
         if(cfg.forWholeRound)return wholeWorkflowReferences(cfg.roundWorkflow);
-        return workflowHas(cfg.speechWorkflow,'reference') || (!cfg.speechWorkflow && wholeWorkflowReferences(cfg.roundWorkflow));
+        return workflowHas(withVoxDefaultReference(cfg.speechWorkflow),'reference') || (!cfg.speechWorkflow && wholeWorkflowReferences(cfg.roundWorkflow));
     }
     return cfg.template ? cfg.template.includes('{{voice.referenceAudio}}') : isLocalVoxCPM(settings);
 }

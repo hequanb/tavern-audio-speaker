@@ -100,6 +100,16 @@ function workflowHas(flow,token) {
     return workflowFields(reachableWorkflow(flow)).some(f=>f.path===flow.bindings[token] || String(f.value).includes('{{'+token+'}}'));
 }
 
+function withVoxDefaultReference(flow) {
+    if(!flow?.output || !/^VoxCPM2-朗读(?:-10步编译)?-API\.json$/u.test(flow.name) || workflowHas(flow,'reference'))return flow;
+    const nodes=Object.values(reachableWorkflow(flow));
+    const node=nodes.find(n=>n.class_type==='RunningHub_VoxCPM_Generate');
+    const audioId=node?.inputs?.reference_audio?.[0];
+    const audio=flow.graph[audioId];
+    if(audio?.class_type!=='LoadAudio' || !/^(?:tavern|sifang)-narrator\.wav$/u.test(audio.inputs?.audio))return flow;
+    return {...flow,bindings:{...flow.bindings,reference:JSON.stringify([audioId,'audio'])}};
+}
+
 function wholeWorkflowReferences(flow) {
     return Boolean(flow?.output && (workflowHas(flow,'dialogue') || Object.values(reachableWorkflow(flow))
         .some(n=>['RunningHub_VoxCPM_MultiSpeaker','RunningHub_VoxCPM_MultiSpeaker_ListReference','FishS2MultiSpeakerTTS'].includes(n.class_type))));

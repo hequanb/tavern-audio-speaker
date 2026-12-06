@@ -1,0 +1,18 @@
+{
+  "male": {
+    "voiceTarget": "男声",
+    "reference": {
+      "referenceName": "默认男声 · 内置参考音",
+      "referenceType": "audio/flac",
+      "referenceText": "灯已经亮了。我们慢慢走，前面就到了。"
+    }
+  },
+  "female": {
+    "voiceTarget": "女声",
+    "reference": {
+      "referenceName": "默认女声 · 内置参考音",
+      "referenceType": "audio/flac",
+      "referenceText": "灯已经亮了。我们慢慢走，前面就到了。"
+    }
+  }
+}

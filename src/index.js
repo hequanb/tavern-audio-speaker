@@ -74,6 +74,7 @@ function writeSettings(context, update) {
 
 // These identities belong to the plugin and are shared across character cards.
 let builtInNarrator;
+let builtInPeople={};
 const voicePresets = [
     { id:'narrator', name:'旁白', tag:'', voice:'Charon', instructions:'用自然、沉稳的叙述口吻朗读，随句意停顿。' },
     { id:'male', name:'默认男声', tag:'UNKNOWN|男声', voice:'Puck', instructions:'用自然的男声说话，语速适中。' },
@@ -99,10 +100,15 @@ function speakerPreset(name = '') {
 function resolveVoicePreset(settings, preset, config = settings.reader?.services?.[voiceService(settings)]) {
     const saved = settings.voicePresets?.[preset.id];
     const savedVoice = roleVoice(saved);
-    const factory = preset.id === 'narrator' ? builtInNarrator : undefined;
+    const factory = preset.id === 'narrator' ? builtInNarrator : builtInPeople[preset.id];
     const configuredVoice = config?.[preset.id];
     const voiceGuide = saved?.voiceGuide ?? factory?.voiceGuide;
-    const reference = !savedVoice.referenceAudio && !savedVoice.voice && !configuredVoice && factory?.reference && acceptsVoiceReference(settings, config || {})
+    // Older presets sometimes saved the default file or selector value when the
+    // user edited another field. Let those defaults pick up the included clip.
+    const oldDefault=(!savedVoice.voice || savedVoice.voice===builtInDefaultVoice ||
+        ((settings.transport==='comfy' || isLocalVoxCPM(settings)) &&
+            (['default',preset.id,preset.voice].includes(savedVoice.voice) || /^(?:tavern|sifang)-(?:male|female|narrator)\.wav$/u.test(savedVoice.voice))));
+    const reference = !savedVoice.referenceAudio && oldDefault && !configuredVoice && factory?.reference && acceptsVoiceReference(settings, config || {})
         ? {...factory.reference, builtInReference:true}
         : undefined;
     let factoryVoice = settings.voice;
@@ -124,7 +130,7 @@ function resolveVoicePreset(settings, preset, config = settings.reader?.services
         ...(voiceGuide && {voiceGuide}),
         language: saved?.language ?? factory?.language ?? '',
         ...savedVoice,
-        voice: savedVoice.voice || configuredVoice || factoryVoice,
+        voice: reference ? '' : savedVoice.voice || configuredVoice || factoryVoice,
         ...reference,
     };
 }

@@ -8,7 +8,7 @@ const manifest=JSON.parse(await readFile(new URL('../manifest.json',import.meta.
 const entry=new URL('../'+manifest.js,import.meta.url);
 const code=await readFile(entry,'utf8');
 const api=new Function(code.slice(0,code.indexOf('export function onActivate'))+
-    '\nreturn {openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection};')();
+    '\nreturn {openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection,readerConfig,writeSettings,voiceService,voiceFor,speechInput,runComfyWorkflow,importComfyWorkflow,wholeMeetingClip};')();
 
 test('SillyTavern can import the manifest entry and resolve each lifecycle hook',async()=>{
     const module=await import(entry.href);
@@ -96,4 +96,50 @@ test('voice design uses the voice description and omits raw drafting notes',()=>
     const character={voiceTarget:'女声',voiceGuide:{basis:'只给起草模型的资料'},dossier:{}};
     assert.equal(api.voiceDesignDirection(character,'年长女性旁白','从容'),'声音描述：年长女性旁白\n日常语气：从容');
     assert.equal(api.voiceDesignDirection(character,'低沉沙哑',''),'声音描述：女声，低沉沙哑');
+});
+
+
+test('default male and female voices use different embedded references on a saved stock Vox workflow',async t=>{
+    const context={extensionSettings:{},saveSettingsDebounced(){}};
+    const settings={transport:'comfy',endpoint:'http://127.0.0.1:8189',model:'VoxCPM2',voice:'tavern-narrator.wav',
+        voicePresets:{male:{voice:'default'},female:{voice:'tavern-narrator.wav'}}};
+    const speechName='VoxCPM2-朗读-API.json',roundName='VoxCPM2-整轮多人-API.json';
+    const flow=async name=>api.importComfyWorkflow(JSON.parse(await readFile(new URL('../comfyui/workflows/'+name,import.meta.url),'utf8')),name);
+    const speechWorkflow=await flow(speechName),roundWorkflow=await flow(roundName);
+    delete speechWorkflow.bindings.reference;
+    api.writeSettings(context,{...settings,reader:{services:{[api.voiceService(settings)]:{speechWorkflow,roundWorkflow}}}});
+    const current=api.readSettings(context),cfg=api.readerConfig(context);
+    const rows=[{speaker:'UNKNOWN|男声',text:'我们去吧。',anchor:0},{speaker:'UNKNOWN|女声',text:'我们去吧。',anchor:1}];
+    const profiles=rows.map(row=>api.voiceFor(row,current,cfg));
+    assert.deepEqual(profiles.map(p=>p.voiceTarget),['男声','女声']);
+    assert.notEqual(profiles[0].referenceAudio,profiles[1].referenceAudio);
+    const explicit={...current,voicePresets:{...current.voicePresets,female:{referenceAudio:btoa('user-recording'),referenceText:'自己的参考音。'}}};
+    assert.equal(api.voiceFor(rows[1],explicit,cfg).referenceAudio,btoa('user-recording'));
+    assert.equal(api.voiceFor(rows[1],{...current,voicePresets:{female:{voice:'custom-female.wav'}}},cfg).voice,'custom-female.wav');
+
+    const uploads=new Set(),requests=[];
+    t.mock.method(globalThis,'fetch',async(url,req)=>{
+        const path=new URL(url).pathname;
+        if(path.endsWith('/upload/image')){
+            const file=req.body.get('image');
+            uploads.add(file.name);
+            return Response.json({name:file.name,subfolder:'test-voices'});
+        }
+        if(path.endsWith('/prompt')){
+            requests.push(JSON.parse(req.body).prompt);
+            return Response.json({prompt_id:'voice'});
+        }
+        if(path.endsWith('/history/voice'))return Response.json({voice:{outputs:{3:{audio:[{filename:'clip.flac'}]}}}});
+        assert.equal(path,'/view');
+        return new Response('sample');
+    });
+    for(const [i,row] of rows.entries())await api.runComfyWorkflow(cfg.speechWorkflow,{settings:current,...api.speechInput(row,profiles[i],current,cfg)});
+    await api.wholeMeetingClip({segments:rows},{settings:current,cfg:{...cfg,speakerPauseMs:0},key:'',
+        signal:new AbortController().signal,library:{clip:async()=>null,saveClip:async()=>{}}});
+    const from=(graph,link)=>graph[link[0]].inputs.audio;
+    const [male,female]=requests.slice(0,2).map(g=>from(g,g[2].inputs.reference_audio));
+    assert.equal(uploads.size,2);
+    assert.notEqual(male,female);
+    assert.ok(male.startsWith('test-voices/ref-') && female.startsWith('test-voices/ref-'));
+    assert.deepEqual([from(requests[2],requests[2][2].inputs.audio_1),from(requests[2],requests[2][2].inputs.audio_2)],[male,female]);
 });

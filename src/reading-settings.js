@@ -10,8 +10,9 @@ function readerConfig(context,settings=readSettings(context)) {
     const reading = { ...readerDefaults, ...config.general, ...config.cards?.[card],
         ...config.services?.[voiceService(settings)] };
     reading.extractor=reading.extractor==='off' ? 'off' : 'http';
-    if(settings.transport==='comfy')for(const slot of ['speechWorkflow','roundWorkflow']){
-        if(reading[slot])reading[slot]=withFishChineseDefault(reading[slot],slot);
+    if(settings.transport==='comfy'){
+        if(reading.speechWorkflow)reading.speechWorkflow=withVoxDefaultReference(withFishChineseDefault(reading.speechWorkflow,'speechWorkflow'));
+        if(reading.roundWorkflow)reading.roundWorkflow=withFishChineseDefault(reading.roundWorkflow,'roundWorkflow');
     }
     reading.engine=ttsEngine(settings,reading);
     reading.promptPreset=activePromptPreset(settings,reading.engine);
