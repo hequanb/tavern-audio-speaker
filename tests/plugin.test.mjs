@@ -8,7 +8,7 @@ const manifest=JSON.parse(await readFile(new URL('../manifest.json',import.meta.
 const entry=new URL('../'+manifest.js,import.meta.url);
 const code=await readFile(entry,'utf8');
 const api=new Function(code.slice(0,code.indexOf('export function onActivate'))+
-    '\nreturn {openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection,readerConfig,writeSettings,voiceService,voiceFor,speechInput,runComfyWorkflow,importComfyWorkflow,wholeMeetingClip};')();
+    '\nreturn {attachStoryReadingBridge,openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection,readerConfig,writeSettings,voiceService,voiceFor,speechInput,runComfyWorkflow,importComfyWorkflow,wholeMeetingClip};')();
 
 test('SillyTavern can import the manifest entry and resolve each lifecycle hook',async()=>{
     const module=await import(entry.href);
@@ -142,4 +142,59 @@ test('default male and female voices use different embedded references on a save
     assert.notEqual(male,female);
     assert.ok(male.startsWith('test-voices/ref-') && female.startsWith('test-voices/ref-'));
     assert.deepEqual([from(requests[2],requests[2][2].inputs.audio_1),from(requests[2],requests[2][2].inputs.audio_2)],[male,female]);
+});
+
+test('the public plugin answers the story bridge and reads only verified visible paragraphs',async()=>{
+    const origin='https://host.example.test',messages=[],listeners=new Map(),starts=[],reads=[],stops=[];
+    const parent={postMessage(data,target){assert.equal(target,origin);messages.push(data);}};
+    const room={parent,location:{origin},addEventListener(type,fn){listeners.set(type,fn);},
+        removeEventListener(type,fn){assert.equal(listeners.get(type),fn);listeners.delete(type);}};
+    const panel={ownerDocument:{defaultView:room,createElement:()=>({})}};
+    const eventSource=new EventEmitter();
+    const type='aistudio-tts:story-reading:v1';
+    eventSource.on(type+':status',data=>messages.push(data));
+    let reading;
+    const release=api.attachStoryReadingBridge({
+        panel,eventSource,line:()=>50,
+        latestMessage:floor=>floor===3?{mes:'<content>[记录|藏起来。]\n雨停了。\n[队长|跟我来。]</content>',swipe_id:2}:null,
+        active:()=>reading,
+        start(control,follow,anchor,restore,stored){
+            reading={control,follow,target:anchor,played:new Set()};
+            starts.push({follow,anchor,restore,stored});
+            control.status.textContent='准备朗读';
+        },
+        stop(...args){stops.push(args);reading=undefined;},
+        playAnchor(state,anchor){reads.push(anchor);state.target=anchor;return Promise.resolve();},
+        audio:{play:async()=>{}}
+    });
+    try{
+        const send=(phase,extra={},sender=parent,senderOrigin=origin)=>listeners.get('message')({
+            source:sender,origin:senderOrigin,data:{type,id:'test',phase,...extra}
+        });
+        send('probe',{},parent,'https://unrelated.example.test');
+        send('probe',{},room);
+        assert.equal(messages.length,0);
+        eventSource.emit(type,{type,id:'test',phase:'probe'});
+        assert.equal(messages.at(-1).message,'ready');
+        send('probe');
+        assert.equal(messages.length,2);
+        send('open',{mode:'all',floor:3,rows:['伪造句子。'],anchor:0});
+        assert.match(messages.at(-1).message,/尚未对齐/);
+        assert.equal(starts.length,0);
+        const rows=['雨停了。','跟我来。'];
+        send('open',{mode:'stored',floor:3,rows,anchor:0});
+        assert.deepEqual(starts[0],{follow:false,anchor:0,restore:false,stored:true});
+        assert.deepEqual(reading.control.snapshot.map(({name,text})=>({name,text})),
+            [{name:'',text:'雨停了。'},{name:'队长',text:'跟我来。'}]);
+        assert.equal(reading.control.swipe,2);
+        send('open',{mode:'follow',floor:3,rows,anchor:0,paragraphMarks:true});
+        await send('read',{anchor:1});
+        assert.deepEqual(reads,[1]);
+        reading.control.markParagraph(1,'已存录音');
+        assert.deepEqual(messages.at(-1),{type:type+':status',id:'test',anchor:1,paragraphState:'已存录音'});
+        send('close',{switching:true});
+        assert.deepEqual(stops,[['已停止。',true]]);
+    }finally{release();}
+    assert.equal(eventSource.listenerCount(type),0);
+    assert.equal(listeners.size,0);
 });

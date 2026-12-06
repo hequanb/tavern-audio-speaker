@@ -411,6 +411,8 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
     const events=ctx.eventTypes || ctx.event_types || {};
     const meetingAudio=panel.ownerDocument.createElement('audio');
     const room=panel.ownerDocument.defaultView;
+    const disposeStoryReading=attachStoryReadingBridge({panel,eventSource:ctx.eventSource,latestMessage,
+        line:()=>configPanel.config().line,active:()=>active,start,stop,playAnchor,audio});
     const liveModes=()=>configPanel.config().extractor==='off' ? ['provided'] : ['provided','extract'];
     const liveStatus=(sessionId,state,details={})=>{
         const status={type:liveMeetingEvent+':status',sessionId,state,line:configPanel.config().line,...details};
@@ -520,6 +522,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         dispose(){stop();design.dispose();readerPopup?.complete(null);observer.disconnect();view.cancelAnimationFrame(frame);
             autoBar?.remove();
             room.removeEventListener('message',hostMeeting);
+            disposeStoryReading();
             subscriptions.forEach(([type,fn])=>ctx.eventSource.removeListener(type,fn));
             for(const type of gestures)page.removeEventListener(type,gesture,true);
             page.removeEventListener('scroll',onScroll,true);
