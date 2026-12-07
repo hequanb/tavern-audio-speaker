@@ -357,11 +357,12 @@ function speechDirection(segment,profile,settings,cfg,language) {
 function speechInput(segment,profile,settings,cfg) {
     const language=segment.language || profile.language || '';
     const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
-    const text=fish && settings.transport!=='comfy'
-        ? segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone) : segment.text;
+    const marked=segment.tts?.text;
+    const text=marked || (fish && settings.transport!=='comfy'
+        ? fishText(segment.text,roleFishTags(profile),segment.tone) : segment.text);
     const tone=fish ? (settings.transport==='comfy'?segment.tone || '':'')
         : speechDirection(segment,profile,settings,cfg,language);
-    return {profile,text,tone,language,...(fish && {fishScript:segment.tts?.text})};
+    return {profile,text,tone,language,...(marked && {fishScript:marked})};
 }
 
 function renderSpeech(segment,profile,settings,cfg,key,signal) {
@@ -434,7 +435,7 @@ function prepareMeetingRound(rows, runtime, rememberPeople, processing='provided
     const units = readingUnits(rows);
     if(processing==='extract')return extractMeetingRound(rows,units,runtime,rememberPeople);
     const metadata = units.map(({anchor},id)=>({id,language:rows[anchor].language,tone:rows[anchor].tone,tts:rows[anchor].tts}));
-    return meetingQueue(rows,finishPlan(units,metadata,'original',[],false,null,runtime.cfg.engine),runtime,rememberPeople);
+    return meetingQueue(rows,finishPlan(units,metadata,'original',[]),runtime,rememberPeople);
 }
 
 async function meetingActors(rows, runtime, ctx, floor) {
@@ -537,7 +538,7 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
         return source;
     });
     const fingerprint=[6,runtime.archiveKey,units,sourceActors,books,cfg.autoGuide,cfg.extractor,cfg.llmUrl,cfg.llmModel];
-    fingerprint.push(cfg.engine || 'vox',cfg.voiceDefaults,cfg.voxPerformance?'ready-vox-style-v1':'ready-tts-v1');
+    fingerprint.push(cfg.engine || 'vox',cfg.voiceDefaults,cfg.voxPerformance,'tts-response-v3');
     if(cfg.engine==='fish')fingerprint.push(cfg.maxChars);
     const guidance=extractionOverride({...cfg,meeting:true}) || cfg.promptPreset?.extraction;
     if(guidance)fingerprint.push(guidance);
@@ -556,9 +557,10 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
     const forReading=plan.map(row=>{
         const supplied=rows[row.anchor];
         const result={...row,language:supplied.language || row.language,tone:supplied.tone || row.tone};
-        const explicit=speechTts(supplied.tts,row.text,cfg.engine);
-        if(explicit)result.tts=explicit;
-        else if(supplied.tone)delete result.tts;
+        const explicit=speechTts(supplied.tts);
+        const tts={...row.tts,...explicit};
+        if(supplied.tone && !explicit?.instructions)delete tts.instructions;
+        result.tts=speechTts(tts);
         if(savedPlan && row.voiceGuide){
             const actor=(row.speakerId && settings.profiles.find(p=>p.actorId===row.speakerId)) || findProfile(settings.profiles,row.speaker);
             if(actor?.voiceGuide)delete result.voiceGuide;
@@ -608,7 +610,13 @@ function audioQueue(runtime) {
         const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
         const cue=fish?plainSpeechText(segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone))
             : speechDirection(segment,profile,settings,cfg,segment.language || profile.language);
-        return readingHash([signature,plainSpeechText(segment.text),segment.language,segment.tone,cue]);
+        const original=plainSpeechText(segment.text);
+        const input=[signature,original,segment.language,segment.tone,cue];
+        if(!fish && segment.tts?.text){
+            const marked=plainSpeechText(segment.tts.text);
+            if(marked!==original)input.push(marked);
+        }
+        return readingHash(input);
     }
     async function load(segment,index) {
         const profile=voiceFor(segment,settings,cfg),hash=await identify(segment,profile);

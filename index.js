@@ -1603,13 +1603,13 @@ function roleFishTags(profile) {
         : fishTags([...String(profile?.voiceGuide?.description ?? profile?.designDescription ?? '').matchAll(/\[([^\]\r\n]+)\]/gu)].map(match=>match[1]));
 }
 
-function fishLiteral(text) {
+function speechLiteral(text) {
     return text.replaceAll('[','［').replaceAll(']','］');
 }
 
 function fishText(text,voiceTags,legacyTone='') {
     const tags=[...new Set([...fishTags(voiceTags),...legacyFishTags(legacyTone)])];
-    return tags.map(tag=>'['+tag+'] ').join('')+fishLiteral(text);
+    return tags.map(tag=>'['+tag+'] ').join('')+speechLiteral(text);
 }
 
 function fishTranscript(value, original) {
@@ -1628,35 +1628,63 @@ function fishTranscript(value, original) {
     const spoken=words.join('').trim();
     const separated=words.map((part,i)=>i?part.replace(/^ /u,''):part).join('').trim();
     if(original!==undefined){
-        const expected=fishLiteral(original).trim();
+        const expected=speechLiteral(original).trim();
         return expected && (spoken===expected || separated===expected) ? original.trim() : null;
     }
     return spoken || null;
 }
 
-function speechTts(input,text,engine) {
-    if(engine==='fish'){
-        const marked=input?.text;
-        return typeof marked==='string' && marked.length<=text.length+1300 && fishTranscript(marked,text)!==null
-            ? {text:marked.trim()} : undefined;
-    }
-    const direction=typeof input?.instructions==='string' ? input.instructions.trim() : '';
-    return direction ? {instructions:Array.from(direction).slice(0,1000).join('')} : undefined;
+const voxInlineTags = [
+    'laughing', 'sigh', 'Uhm', 'Shh',
+    'Question-ah', 'Question-ei', 'Question-en', 'Question-oh',
+    'Surprise-wa', 'Surprise-yo', 'Dissatisfaction-hnn'
+];
+
+function speechTts(input) {
+    const text=typeof input?.text==='string' ? input.text.trim() : '';
+    const instructions=typeof input?.instructions==='string' ? input.instructions.trim() : '';
+    if(text || instructions)return {...(text && {text}),...(instructions && {instructions})};
+}
+
+function splitPreparedSpeech(text,limit) {
+    if(Array.from(text).length<=limit)return [text];
+    const cues=[];
+    let removed=0;
+    const spoken=text.replace(/\[[^\[\]\r\n]+\]|\([^()\r\n]+\)/gu,(tag,index)=>{
+        cues.push({offset:index-removed,length:tag.length});
+        removed+=tag.length;
+        return '';
+    });
+    const parts=spoken.split('\n').flatMap(line=>splitSpeech(line,limit));
+    if(parts.length<=1)return [text];
+    let spokenEnd=0, textEnd=0, cueIndex=0, cueLength=0;
+    // Slice the model's own text at spoken boundaries, leaving cues intact.
+    return parts.map((part,index)=>{
+        const offset=spoken.indexOf(part,spokenEnd);
+        spokenEnd=offset+part.length;
+        while(cueIndex<cues.length && cues[cueIndex].offset<spokenEnd){
+            cueLength+=cues[cueIndex].length;
+            cueIndex++;
+        }
+        const end=index===parts.length-1 ? text.length : spokenEnd+cueLength;
+        const chunk=text.slice(textEnd,end);
+        textEnd=end;
+        return chunk;
+    });
 }
 
 function splitSpeechSegments(row,limit) {
-    if(row.tts?.text && Array.from(row.text).length<=limit)return [row];
+    if(row.tts?.text)return splitPreparedSpeech(row.tts.text,limit).map(text=>
+        text===row.tts.text ? row : {...row,tts:{...row.tts,text}});
     let end=0;
     return splitSpeech(row.text,limit).map(text=>{
         const at=row.text.indexOf(text,end);
         end=at+text.length;
-        const result={...row,text,offset:(row.offset||0)+at};
-        if(row.tts?.text)delete result.tts;
-        return result;
+        return {...row,text,offset:(row.offset||0)+at};
     });
 }
 
-function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=null, engine='vox') {
+function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=null) {
     const rows = new Map();
     for (const row of answer) {
         if (!Number.isInteger(row?.id) || row.id < 0 || row.id >= units.length || rows.has(row.id)) {
@@ -1701,7 +1729,7 @@ function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=n
             }
         }
         const text=canShorten ? summary : unit.text;
-        const tts=speechTts(row.tts,text,engine);
+        const tts=speechTts(row.tts);
         return { ...unit, speaker, aliasFor,...(guide && {voiceGuide:guide}), text,
             language: String(row.language || '').slice(0,32), tone: String(row.tone || '').slice(0,100),
             ...(tts && {tts}) };
@@ -1712,7 +1740,7 @@ function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=n
         // Accept finer model boundaries only when every character is backed by
         // the source, in order. An incomplete rewrite falls back to verbatim.
         if (!row.parts.length || row.parts.some(p=>!p || typeof p.text!=='string' || !p.text.length) ||
-            row.parts.map(p=>p.text).join('')!==unit.text) return [resolve(unit,{})];
+            row.parts.map(p=>p.text).join('')!==unit.text) return [resolve(unit,row)];
         let offset=unit.offset;
         return row.parts.map(part=>{
             const text=unit.text.slice(offset-unit.offset,offset-unit.offset+part.text.length);
@@ -1732,9 +1760,12 @@ function extractionPreset(mode,meeting=false) {
 }
 
 const fishExtractionContract='\n每个实际朗读项额外输出 "tts" 字段，例如 {"tts":{"text":"完整的 Fish 合成文本"}}。tts.text 中的方括号内写短英文标签，方括号外逐字保持待朗读内容（含标点，原文的 ASCII 方括号转为全角）。有 parts 时，每项各写自己的 tts。仅纯旁白采用 summary 时按 summary 标注。句首沿用该人物已有的 fishTags，旁白和无名人物可查 defaultVoices，按需要把 [whispering]、[short pause]、[emphasis] 等标签放到对应词句前。无表演变化时保留原文。不要加入角色名、解释、括号外的音色说明或虚构台词。连续的标签可直接贴在词句前。若同时返回 voiceGuide，可附长期英文标签数组 fishTags。';
-const naturalExtractionContract='\n每个实际朗读项可给 "tts" 字段，例如 {"tts":{"instructions":"最终演绎指令"}}。把该角色已有的听感声线、日常说话习惯与此刻的音量、速度、停顿、情绪变化等合成一段简洁自然的指令。旁白和无名人物可查 defaultVoices。稳定声线在前，本句具体演绎在后。只保留实际能听出来的要求，优先突出本句最重要的变化。资料、角色履历、内心独白和台词保留在各自字段。没有根据的听感要求可以省略。';
+const naturalExtractionContract='\n每个实际朗读项返回 "tts" 字段，例如 {"tts":{"instructions":"最终演绎指令","text":"完整的合成文本"}}。tts.text 返回待朗读的原文，纯旁白采用 summary 时返回该摘要。把该角色已有的听感声线、日常说话习惯与此刻的音量、速度、停顿、情绪变化等合成一段简洁自然的指令。旁白和无名人物可查 defaultVoices。稳定声线在前，本句具体演绎在后。只保留实际能听出来的要求，优先突出本句最重要的变化。资料、角色履历、内心独白和台词保留在各自字段。没有根据的听感要求可以省略。';
 
-const voxExtractionContract='\n每个实际朗读项给出 "tts" 字段，例如 {"tts":{"instructions":"本句的最终演绎指令"}}，parts 中的每项也按自己的场景生成。先判断当句真正需要的语气、速度、停顿和轻重。用人物或默认声线的 voiceStyle 补充仍适合本句的日常习惯，再写场景所需的变化。两者冲突时只保留场景需要的演法，例如平时慢条斯理、此刻急着警告，就写急促的警告，不要求慢速。参考录音负责音色；指令只写怎么说，不写性别、听觉年龄、音区、嗓音质感、人物资料或台词本身。使用一段简洁的纯文字，不加外层括号或字段标题。';
+const voxExtractionContract='\n每个实际朗读项给出 "tts" 字段，例如 {"tts":{"instructions":"本句的最终演绎指令","text":"完整的 VoxCPM2 合成文本"}}，parts 中的每项也按自己的场景生成。先判断当句真正需要的语气、速度、停顿和轻重。用人物或默认声线的 voiceStyle 补充仍适合本句的日常习惯，再写场景所需的变化。两者冲突时只保留场景需要的演法，例如平时慢条斯理、此刻急着警告，就写急促的警告，不要求慢速。参考录音负责音色；指令只写怎么说，不写性别、听觉年龄、音区、嗓音质感、人物资料或台词本身。使用一段简洁的纯文字，不加外层括号或字段标题。';
+
+const voxInlineRule='tts.text 是完整的 VoxCPM2 合成文本。使用原台词或旁白原文，纯旁白采用 summary 时改用该摘要。按场景可在对应位置少量插入这些标签：'+
+    voxInlineTags.map(tag=>'['+tag+']').join('、')+'。不要新增标签、使用圆括号作行内指令或为标签添加空格。除插入标签和把原有半角方括号转为全角外，保留待朗读文字、标点和空白。没有合适的标签时直接返回待朗读文本。';
 
 function voxStoryExtractionPreset(mode) {
     return [
@@ -1743,24 +1774,25 @@ function voxStoryExtractionPreset(mode) {
         '### 一、角色归属与基础字段',
         '1. paragraphs 是输入的正文段落。每个输入 id 按原编号返回一次，沿用明确署名。旁白 speaker 填空字符串。',
         '2. 署名缺失时，用 candidates（人物资料）、本段的 people（匹配的人名）和 previous（前文）辅助判断实际说话的人。previous 仅用于消解指代。确定姓名时填原名，无名时填 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。只有依据明确时才指定男女声。不要将听者、被提及者或其他在场人物当作发言人。',
-        '3. language 填原文语言代码，如 zh-CN、en、ja。普通段落的台词和旁白由插件按 id 取原文。保持台词原样，不翻译，也不将前文或相邻段落的台词移入本段。',
-        '4. 同一编号内若有旁白与未加引号的发言混排，可增加 "parts" 数组，每项例如 {"text":"…","speaker":"","language":"zh-CN","tone":"","summary":"","tts":{"instructions":""}}。按顺序拼接各项 text 必须逐字等于此段原文，包括标点和空白。已有署名或标为 quoted 的台词保持原样，跳过拆分。',
+        '3. language 填原文语言代码，如 zh-CN、en、ja。插件按 id 核对待朗读文字。保持台词原样，不翻译，也不将前文或相邻段落的台词移入本段。',
+        '4. 同一编号内若有旁白与未加引号的发言混排，可增加 "parts" 数组，每项例如 {"text":"…","speaker":"","language":"zh-CN","tone":"","summary":"","tts":{"instructions":"","text":"…"}}。按顺序拼接各项外层 text 必须逐字等于此段原文，包括标点和空白。已有署名或标为 quoted 的台词保持原样，跳过拆分。同一个人前后语气变化可以留在同一份 tts.text 里，不需要为此拆 parts。',
         mode==='summary'
             ? '5. 当前模式为「旁白摘要加完整对话」。仅对确定是纯旁白的段落或 parts 项填写简短、忠实且比原文短的 summary。含对白或无法确定时留空。若生成摘要，按摘要实际朗读的内容设计语气。'
             : '5. 当前模式为「原文朗读」。所有 summary 都留空字符串。',
         '',
         '### 二、当句语气和 VoxCPM2 演绎指令',
-        '每个实际朗读项，包括 parts 中的每一项，都填写 "tone" 和 "tts" 字段，结构例如 {"tone":"","tts":{"instructions":"…"}}。',
+        '每个实际朗读项，包括 parts 中的每一项，都填写 "tone" 和 "tts" 字段，结构例如 {"tone":"","tts":{"instructions":"…","text":"…"}}。',
         '1. tone 只写本句可听见的变化，如语速、音量、停顿、重音或发声方式。场景需要时可用「隔着门压低声音喊」之类的描述。无明确的演绎变化时留空。',
-        '2. tts.instructions 是插件直接交给 VoxCPM2 节点 control_instruction 的最终演绎指令。先判断这句需要怎样说，再从该人物或 defaultVoices 中对应默认声线的 voiceStyle（平时的说话习惯）保留适合本句的部分。场景需求优先，只舍弃与场景冲突的习惯。例如角色平时慢条斯理，此刻急着警告，就写「急促地压低声音警告」，仍可保留相容的「句尾轻收」。',
+        '2. tts.instructions 是插件直接交给 VoxCPM2 节点 control_instruction 的整段演绎指令，直接写自然语言，内容不加括号，允许留空。先判断整段需要怎样说，再从该人物或 defaultVoices 中对应默认声线的 voiceStyle（平时的说话习惯）保留适合本句的部分。场景需求优先，只舍弃与场景冲突的习惯。例如角色平时慢条斯理，此刻急着警告，就写「急促地压低声音警告」，仍可保留相容的「句尾轻收」。',
         '3. 参考音频负责提供音色。指令只写可听见的演法，如语速、停顿、音量、重音、呼吸、发声动作。省略性别、年龄感、音区、嗓音质感、无声动作、人物背景和台词正文。',
-        '4. 使用一行连贯的中文短语，可用逗号分隔，长度目标约为 12 到 35 个汉字。演绎指令放在合法的 JSON 字符串中，字符串内容不加圆括号、重复引号、字段标题或换行。节点会加外层圆括号，参考音频和台词由插件另传。',
+        '4. 使用一行连贯的中文短语，可用逗号分隔，长度目标约为 12 到 35 个汉字。演绎指令放在合法的 JSON 字符串中，字符串内容不加圆括号、重复引号、字段标题或换行。节点会负责加外层圆括号，参考音频和台词由插件另传。',
+        '5. tts.text 返回完整的待朗读文字。采用旁白摘要时用 summary 作为底稿，其他情况用原文。需要叹气、笑声等副语言表现时，用 [sigh]、[laughing] 这类方括号标签，放在实际发生的位置。同一段可以放多个标签（这两个只是示例，不限固定名单）。行内 () 目前仅用于显式实验，不要把它当成已经验证的逐句语气控制指令。除插入标签和把原有半角方括号转为全角外，完整保留待朗读文字、标点和空白。',
         '',
         '### 三、输出示例',
         '只参考结构和粒度，按实际输入生成。只输出 JSON 数组。',
         '[',
-        '  {"id":0,"speaker":"林舟","language":"zh-CN","tone":"急促、压低声音","summary":"","tts":{"instructions":"急促地压低声音警告，句尾轻收"}},',
-        '  {"id":1,"speaker":"","language":"zh-CN","tone":"平缓叙述","summary":"","tts":{"instructions":"语速平稳从容，句间停顿自然，语气冷静克制"}}',
+        '  {"id":0,"speaker":"林舟","language":"zh-CN","tone":"先叹气，后转为轻快","summary":"","tts":{"instructions":"开头低声说，后半句转为轻快","text":"[sigh]我还以为你不来了。[laughing]太好了，你终于到了！"}},',
+        '  {"id":1,"speaker":"","language":"zh-CN","tone":"平缓叙述","summary":"","tts":{"instructions":"语速平稳从容，句间停顿自然","text":"走廊又安静了下来。"}}',
         ']'
     ].join('\n');
 }
@@ -1777,7 +1809,7 @@ function extractionSystem(settings) {
     const supplement=guidance?'\n配音方案的本句语气要求：'+guidance:'';
     if(settings.voxPerformance && settings.engine!=='fish' && !settings.meeting)
         return voxStoryExtractionPreset(settings.mode)+supplement;
-    const contract=settings.engine==='fish'?fishExtractionContract:settings.voxPerformance?voxExtractionContract:naturalExtractionContract;
+    const contract=settings.engine==='fish'?fishExtractionContract:settings.voxPerformance?voxExtractionContract+'\n'+voxInlineRule:naturalExtractionContract;
     const maintain=settings.meeting && settings.autoGuide==='on';
     const guideRule=' 对有持续关系且有档案依据的 recurring 发言者，可在其首项附声音设定，结构例如 {"voiceGuide":{"voiceTarget":"…","basis":"…","description":"…","dailyTone":"…"}}。第一项 voiceTarget 为女声、男声、中性声线或未指定。优先沿用本人明确的 voiceTarget，其次参考明确的性别或声线资料。缺少依据时保留未指定。basis 须逐字引用本人的 profile、roleNotes 或 worldbook 的短句。description 先写已知声线，再把性格、身份与说话习惯转成音区、质感、语速或停顿；低音区与沙哑只修饰已知的声线。dailyTone 描述日常表演。当前心声和本轮情绪只用于逐句 tone，不作长期依据。手工设定、路人、证据不足者省略 voiceGuide。';
     const storyRule=settings.storyBatch?' 每项独立按 id 返回。previous 是该段的前文，只用来消解指代。people 是匹配这段的人物。请勿把前文或另一段台词写入本段。':'';
@@ -1820,7 +1852,7 @@ async function extractPlan(sourceUnits, candidates, books, settings, runModel) {
     }
     if (!Array.isArray(answer)) throw new Error('提取模型没有返回段落数组。');
     if (settings.requireAll && answer.length!==units.length) throw new Error('提取模型返回的段落数与本轮原文不一致。');
-    return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null,settings.engine);
+    return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null);
 }
 
 async function readingHash(value) {
@@ -2428,8 +2460,8 @@ function openMeetingTTS(host, {onStatus=()=>{},readProfiles}={}) {
                 ...(typeof speakerId==='string' && {speakerId}),
                 ...(typeof language==='string' && {language}),
                 ...(typeof tone==='string' && {tone}),
-                ...(tts && {tts:{...(typeof tts.text==='string' && {text:tts.text.slice(0,text.length+1300)}),
-                    ...(typeof tts.instructions==='string' && {instructions:tts.instructions.slice(0,1000)})}})
+                ...(tts && {tts:{...(typeof tts.text==='string' && {text:tts.text}),
+                    ...(typeof tts.instructions==='string' && {instructions:tts.instructions})}})
             }));
             if(archiveId!==undefined && (typeof archiveId!=='string' || !archiveId || archiveId.length>200))throw new TypeError('存档轮次编号无效。');
             if(resume)resumes.set(roundId,{length:speech.length,autoplay,wholeRound});
@@ -3429,11 +3461,12 @@ function speechDirection(segment,profile,settings,cfg,language) {
 function speechInput(segment,profile,settings,cfg) {
     const language=segment.language || profile.language || '';
     const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
-    const text=fish && settings.transport!=='comfy'
-        ? segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone) : segment.text;
+    const marked=segment.tts?.text;
+    const text=marked || (fish && settings.transport!=='comfy'
+        ? fishText(segment.text,roleFishTags(profile),segment.tone) : segment.text);
     const tone=fish ? (settings.transport==='comfy'?segment.tone || '':'')
         : speechDirection(segment,profile,settings,cfg,language);
-    return {profile,text,tone,language,...(fish && {fishScript:segment.tts?.text})};
+    return {profile,text,tone,language,...(marked && {fishScript:marked})};
 }
 
 function renderSpeech(segment,profile,settings,cfg,key,signal) {
@@ -3506,7 +3539,7 @@ function prepareMeetingRound(rows, runtime, rememberPeople, processing='provided
     const units = readingUnits(rows);
     if(processing==='extract')return extractMeetingRound(rows,units,runtime,rememberPeople);
     const metadata = units.map(({anchor},id)=>({id,language:rows[anchor].language,tone:rows[anchor].tone,tts:rows[anchor].tts}));
-    return meetingQueue(rows,finishPlan(units,metadata,'original',[],false,null,runtime.cfg.engine),runtime,rememberPeople);
+    return meetingQueue(rows,finishPlan(units,metadata,'original',[]),runtime,rememberPeople);
 }
 
 async function meetingActors(rows, runtime, ctx, floor) {
@@ -3609,7 +3642,7 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
         return source;
     });
     const fingerprint=[6,runtime.archiveKey,units,sourceActors,books,cfg.autoGuide,cfg.extractor,cfg.llmUrl,cfg.llmModel];
-    fingerprint.push(cfg.engine || 'vox',cfg.voiceDefaults,cfg.voxPerformance?'ready-vox-style-v1':'ready-tts-v1');
+    fingerprint.push(cfg.engine || 'vox',cfg.voiceDefaults,cfg.voxPerformance,'tts-response-v3');
     if(cfg.engine==='fish')fingerprint.push(cfg.maxChars);
     const guidance=extractionOverride({...cfg,meeting:true}) || cfg.promptPreset?.extraction;
     if(guidance)fingerprint.push(guidance);
@@ -3628,9 +3661,10 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
     const forReading=plan.map(row=>{
         const supplied=rows[row.anchor];
         const result={...row,language:supplied.language || row.language,tone:supplied.tone || row.tone};
-        const explicit=speechTts(supplied.tts,row.text,cfg.engine);
-        if(explicit)result.tts=explicit;
-        else if(supplied.tone)delete result.tts;
+        const explicit=speechTts(supplied.tts);
+        const tts={...row.tts,...explicit};
+        if(supplied.tone && !explicit?.instructions)delete tts.instructions;
+        result.tts=speechTts(tts);
         if(savedPlan && row.voiceGuide){
             const actor=(row.speakerId && settings.profiles.find(p=>p.actorId===row.speakerId)) || findProfile(settings.profiles,row.speaker);
             if(actor?.voiceGuide)delete result.voiceGuide;
@@ -3680,7 +3714,13 @@ function audioQueue(runtime) {
         const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
         const cue=fish?plainSpeechText(segment.tts?.text || fishText(segment.text,roleFishTags(profile),segment.tone))
             : speechDirection(segment,profile,settings,cfg,segment.language || profile.language);
-        return readingHash([signature,plainSpeechText(segment.text),segment.language,segment.tone,cue]);
+        const original=plainSpeechText(segment.text);
+        const input=[signature,original,segment.language,segment.tone,cue];
+        if(!fish && segment.tts?.text){
+            const marked=plainSpeechText(segment.tts.text);
+            if(marked!==original)input.push(marked);
+        }
+        return readingHash(input);
     }
     async function load(segment,index) {
         const profile=voiceFor(segment,settings,cfg),hash=await identify(segment,profile);
@@ -3721,7 +3761,7 @@ function audioQueue(runtime) {
 async function storyParagraphs(source,cfg) {
     const seen=new Map();
     const fingerprint=[source.identity,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books];
-    if(cfg.engine)fingerprint.push(cfg.engine,cfg.voiceDefaults,cfg.voxPerformance?'ready-vox-style-v1':'ready-tts-v1');
+    if(cfg.engine)fingerprint.push(cfg.engine,cfg.voiceDefaults,cfg.voxPerformance,'tts-response-v3');
     if(cfg.engine==='fish')fingerprint.push(cfg.maxChars);
     const guidance=extractionOverride(cfg) || cfg.promptPreset?.extraction;
     if(guidance)fingerprint.push(guidance);
@@ -3835,7 +3875,8 @@ async function loadReadingPlan(source,runtime,signal) {
     return result.flat();
 }
 
-async function storySpeechChunks(rows,limit,queue,library) {
+async function storySpeechChunks(rows,cfg,queue,library) {
+    const limit=cfg.maxChars;
     const chunks=rows.flatMap(row=>splitSpeechSegments(row,limit));
     function canJoin(a,b){
         return a && !a.tts && !b.tts && a.offset+a.text.length===b.offset && a.speaker===b.speaker && a.speakerId===b.speakerId && a.tone===b.tone && a.language===b.language &&
@@ -3911,7 +3952,7 @@ function enqueueStoryAudioBatches(pages,slots,runtime,startAnchor){
         batch=[];size=0;
     }
     for(const {anchor} of pages){
-        const slot=slots[anchor],lengths=slot.chunks.map(c=>Array.from(c.text).length);
+        const slot=slots[anchor],lengths=slot.chunks.map(c=>Array.from(c.tts?.text || c.text).length);
         const total=lengths.reduce((a,b)=>a+b,0);
         if(anchor<=last || (last<startAnchor && anchor>=startAnchor) || size+total>limit)flush();
         for(const [index,length] of lengths.entries()){
@@ -3925,6 +3966,7 @@ function enqueueStoryAudioBatches(pages,slots,runtime,startAnchor){
 
 async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,onMark,legacyRecording}={}) {
     const {cfg,library,signal}=runtime;
+    const refreshRecording=cfg.extractor!=='off' && cfg.llmUrl && cfg.llmModel;
     runtime={...runtime,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
     const paragraphs=await storyParagraphs(source,cfg);
     signal.throwIfAborted();
@@ -3949,7 +3991,8 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         const saved=Promise.all(jobs).then(async()=>{
             signal.throwIfAborted();
             chunks.forEach((_,i)=>{hashes[i]=slot.hashes?.[i] ?? queue.hash(i);});
-            await library.saveRecord(p.recordingKey,{chunks,hashes,...(cfg.voxPerformance && {voxPerformance:true})});
+            await library.saveRecord(p.recordingKey,{chunks,hashes,...(cfg.voxPerformance && {voxPerformance:true}),
+                ...(refreshRecording && {planKey:p.key})});
             if(cfg.maxFiles || cfg.maxMiB){
                 const retained=await library.record(p.recordingKey);
                 if(Object.keys(retained?.hashes||{}).length!==chunks.length){mark(p.anchor,'录音待补齐');return;}
@@ -3967,6 +4010,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         }};
     }
     let oldRecording;
+    const fallbackRecordings=new Map();
     async function readRecording(p){
         let record=await library.record(p.recordingKey);
         if(!record && legacyRecording){
@@ -4017,10 +4061,30 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 if(!exact.every(Boolean))return;
             }catch{ return; }
             signal.throwIfAborted();
+            if(refreshRecording && record.planKey!==p.key){
+                fallbackRecordings.set(p,record);
+                return;
+            }
             slots[p.anchor].resolve(recordingTrack(p,record,true));
             recorded.add(p.anchor);
         }));
         return recorded;
+    }
+    async function recoverOldRecordings(error){
+        if(!fallbackRecordings.size || signal.aborted)throw error;
+        // Let successful extraction batches publish before recovering the rest.
+        await prepareAudio;
+        await Promise.all([...fallbackRecordings].map(async ([p,record])=>{
+            const slot=slots[p.anchor];
+            if(slot.state)return;
+            const available=await Promise.all(record.chunks.map((_,i)=>{
+                const hash=record.hashes[i];
+                return hash && library.clip(hash);
+            })).then(clips=>clips.every(Boolean),()=>false);
+            signal.throwIfAborted();
+            if(available)slot.resolve(recordingTrack(p,record));
+        }));
+        if(slots.some(slot=>!slot.state))throw error;
     }
     function group(anchor){
         const slot=slots[anchor];
@@ -4034,7 +4098,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         const prepared=await Promise.allSettled(pages.map(async p=>{
             const slot=slots[p.anchor];
             slot.queue=audioQueue(runtime);
-            slot.chunks=await storySpeechChunks(result[p.anchor],cfg.maxChars,slot.queue,library);
+            slot.chunks=await storySpeechChunks(result[p.anchor],cfg,slot.queue,library);
             if(!slot.chunks.length)throw new Error('第 '+(p.anchor+1)+' 段没有可朗读文本。');
             if(comfy){slot.batchAudio=[];slot.hashes=[];}
         }));
@@ -4059,7 +4123,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         prepareAudio=prepareAudio.then(()=>stageAudio(ordered,result)).catch(error=>{
             for(const {anchor} of pages){slots[anchor].reject(error);mark(anchor,'合成未完成');}
         });
-    }},signal)).then(()=>prepareAudio);
+    }},signal)).then(()=>prepareAudio).catch(recoverOldRecordings);
     complete.catch(error=>{slots.forEach((slot,i)=>{
         if(!slot.state){mark(i,'提取未完成');slot.reject(error);}
     });});
@@ -4180,10 +4244,16 @@ function withVoxDefaultReference(flow) {
 
 function usesVoxCPM(settings,cfg) {
     if(cfg.engine==='fish')return false;
-    if(settings.transport!=='comfy')return /^voxcpm2$/iu.test(settings.model || '');
+    const isVoxCPM2=name=>typeof name==='string' && /(?:^|[/\\])voxcpm2$/iu.test(name.trim());
+    if(settings.transport!=='comfy')return isVoxCPM2(settings.model);
     const flow=cfg.forWholeRound ? cfg.roundWorkflow : cfg.speechWorkflow || cfg.roundWorkflow;
-    return Boolean(flow?.output && Object.values(reachableWorkflow(flow)).some(node=>
-        /^RunningHub_VoxCPM_(?:Generate|MultiSpeaker(?:_ListReference)?)$/u.test(node.class_type)));
+    if(!flow?.output)return false;
+    const graph=reachableWorkflow(flow);
+    return Object.values(graph).some(node=>{
+        if(!/^RunningHub_VoxCPM_(?:Generate|MultiSpeaker(?:_ListReference)?)$/u.test(node.class_type))return false;
+        const loader=graph[node.inputs.model?.[0]];
+        return loader?.class_type==='RunningHub_VoxCPM_LoadModel' && isVoxCPM2(loader.inputs.model_name);
+    });
 }
 
 function wholeWorkflowReferences(flow) {
@@ -4265,6 +4335,12 @@ function workflowGraph(flow,values) {
     return graph;
 }
 
+function voxMeetingScriptLine(line){
+    // A literal [spkN] inside a line would start another turn in the node.
+    const text=line.text.replace(/\[(spk\d+)\]/giu,'［$1］').replace(/[\r\n]+/gu,' ');
+    return '[spk'+line.slot+']'+text;
+}
+
 // An opaque mixed track has no speaker timestamps. Keep the boundaries in the
 // VoxCPM graph and join contiguous turns with silence before its output node.
 function spaceVoxMeetingTurns(graph,id,lines){
@@ -4275,7 +4351,7 @@ function spaceVoxMeetingTurns(graph,id,lines){
             runs.push({controls:new Map(),text:[],pause:line.pauseBeforeMs});
         const run=runs.at(-1);
         run.controls.set(line.slot,line.control);
-        run.text.push('[spk'+line.slot+']'+line.text.replace(/[\r\n]+/gu,' '));
+        run.text.push(voxMeetingScriptLine(line));
     }
     if(!runs.length || (runs.length===1 && [...runs[0].controls.values()].every(control=>control===undefined)))return;
     const original=graph[id];
@@ -4420,8 +4496,9 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
             const acceptsRefs=wholeWorkflowReferences(flow);
             for(const role of round.cast)cast.push({...role,file:acceptsRefs?await referenceFile(role.profile):''});
             values.script=round.lines.map(l=>{
-                const text=fishRound?l.fishScript || fishText(l.text,cast[l.slot-1].tags,l.tone):l.text;
-                return (fishRound?'[speaker_'+l.slot+']: ':'[spk'+l.slot+']')+text.replace(/[\r\n]+/gu,' ');
+                if(!fishRound)return voxMeetingScriptLine(l);
+                const text=l.fishScript || fishText(l.text,cast[l.slot-1].tags,l.tone);
+                return '[speaker_'+l.slot+']: '+text.replace(/[\r\n]+/gu,' ');
             }).join('\n');
             values.speakers=cast.map((r,i)=>'[spk'+(i+1)+']'+r.control).join('\n');
             values.dialogue=JSON.stringify(round.lines.map(l=>({...l,voice:cast[l.slot-1].profile.voice||'',reference:cast[l.slot-1].file})));
@@ -4537,8 +4614,9 @@ async function wholeMeetingClip(plan,runtime){
         }
         speakers.push(row.turnSpeaker ?? id);
         const slot=roles.get(id),profile=cast[slot-1].profile;
-        lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:plainSpeechText(row.text),anchor:row.anchor,
-            fishScript:plainSpeechText(row.tts?.text),
+        const marked=plainSpeechText(row.tts?.text);
+        lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:marked || plainSpeechText(row.text),anchor:row.anchor,
+            fishScript:marked,
             control:speechDirection(row,profile,settings,roundConfig,row.language || profile.language)});
     }
     if(!lines.length)throw new Error('这一轮没有可合成的发言。');
@@ -4678,7 +4756,7 @@ const voiceTargetCues={
 
 function parseVoiceDraft(raw,inputs,engine='vox'){
     const g=JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,''));
-    const tts=speechTts(g?.tts,inputs.sampleText || '',engine);
+    const tts=speechTts(g?.tts);
     const draftedDescription=typeof g?.description==='string' ? g.description.trim() : '';
     const draftedTone=typeof g?.dailyTone==='string' ? g.dailyTone.trim() : '';
     if(!tts?.instructions && (!draftedDescription || (engine==='fish' && !draftedTone)))
@@ -4994,8 +5072,8 @@ function meetingSpeechRow(row, processing = 'provided') {
     return {name, text,...(transientSpeaker && {transientSpeaker}),
         ...(typeof row.speakerId==='string' && row.speakerId.trim() && {speakerId:row.speakerId.trim().slice(0,128)}),
         language:field(row.language, tag?.[1], 32), tone:field(row.tone, tag?.[2], 100),
-        ...(row.tts && {tts:{...(typeof row.tts.text==='string' && {text:row.tts.text.slice(0,text.length+1300)}),
-            ...(typeof row.tts.instructions==='string' && {instructions:row.tts.instructions.slice(0,1000)})}})};
+        ...(row.tts && {tts:{...(typeof row.tts.text==='string' && {text:row.tts.text}),
+            ...(typeof row.tts.instructions==='string' && {instructions:row.tts.instructions})}})};
 }
 
 function liveMeetingPlayer({currentChat, prepare, prefetch, speak, restore, onOpen, onError, onStatus, modes = () => ['provided','extract']}) {
@@ -5693,6 +5771,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         async prepare(rows,signal,processing,roundId,sessionId,archiveId,profiles,whole){
             const cfg=configPanel.config(), selected=settings();
             if(whole && (selected.transport!=='comfy' || !cfg.roundWorkflow))throw new Error('请先启用 ComfyUI 工作流并导入整轮多人工作流。');
+            if(whole)cfg.voxPerformance=usesVoxCPM(selected,{...cfg,forWholeRound:true});
             const planKey=await meetingProgressKey(rows,archiveId),archiveKey=(whole?'whole-':'')+planKey;
             const runtime={library,settings:selected,cfg,key:key(selected),signal,getContext,secret:configPanel.secret,archiveKey:planKey,profiles,runAudio:runMeetingAudio,
                 onExtract:(matched,total)=>liveStatus(sessionId,'extracting',{roundId,message:'正在分析本轮发言，已匹配档案 '+matched+' / '+total+'。'})};

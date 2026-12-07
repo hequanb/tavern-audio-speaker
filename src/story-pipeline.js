@@ -3,7 +3,7 @@
 async function storyParagraphs(source,cfg) {
     const seen=new Map();
     const fingerprint=[source.identity,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books];
-    if(cfg.engine)fingerprint.push(cfg.engine,cfg.voiceDefaults,cfg.voxPerformance?'ready-vox-style-v1':'ready-tts-v1');
+    if(cfg.engine)fingerprint.push(cfg.engine,cfg.voiceDefaults,cfg.voxPerformance,'tts-response-v3');
     if(cfg.engine==='fish')fingerprint.push(cfg.maxChars);
     const guidance=extractionOverride(cfg) || cfg.promptPreset?.extraction;
     if(guidance)fingerprint.push(guidance);
@@ -117,7 +117,8 @@ async function loadReadingPlan(source,runtime,signal) {
     return result.flat();
 }
 
-async function storySpeechChunks(rows,limit,queue,library) {
+async function storySpeechChunks(rows,cfg,queue,library) {
+    const limit=cfg.maxChars;
     const chunks=rows.flatMap(row=>splitSpeechSegments(row,limit));
     function canJoin(a,b){
         return a && !a.tts && !b.tts && a.offset+a.text.length===b.offset && a.speaker===b.speaker && a.speakerId===b.speakerId && a.tone===b.tone && a.language===b.language &&
@@ -193,7 +194,7 @@ function enqueueStoryAudioBatches(pages,slots,runtime,startAnchor){
         batch=[];size=0;
     }
     for(const {anchor} of pages){
-        const slot=slots[anchor],lengths=slot.chunks.map(c=>Array.from(c.text).length);
+        const slot=slots[anchor],lengths=slot.chunks.map(c=>Array.from(c.tts?.text || c.text).length);
         const total=lengths.reduce((a,b)=>a+b,0);
         if(anchor<=last || (last<startAnchor && anchor>=startAnchor) || size+total>limit)flush();
         for(const [index,length] of lengths.entries()){
@@ -207,6 +208,7 @@ function enqueueStoryAudioBatches(pages,slots,runtime,startAnchor){
 
 async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,onMark,legacyRecording}={}) {
     const {cfg,library,signal}=runtime;
+    const refreshRecording=cfg.extractor!=='off' && cfg.llmUrl && cfg.llmModel;
     runtime={...runtime,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
     const paragraphs=await storyParagraphs(source,cfg);
     signal.throwIfAborted();
@@ -231,7 +233,8 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         const saved=Promise.all(jobs).then(async()=>{
             signal.throwIfAborted();
             chunks.forEach((_,i)=>{hashes[i]=slot.hashes?.[i] ?? queue.hash(i);});
-            await library.saveRecord(p.recordingKey,{chunks,hashes,...(cfg.voxPerformance && {voxPerformance:true})});
+            await library.saveRecord(p.recordingKey,{chunks,hashes,...(cfg.voxPerformance && {voxPerformance:true}),
+                ...(refreshRecording && {planKey:p.key})});
             if(cfg.maxFiles || cfg.maxMiB){
                 const retained=await library.record(p.recordingKey);
                 if(Object.keys(retained?.hashes||{}).length!==chunks.length){mark(p.anchor,'录音待补齐');return;}
@@ -249,6 +252,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         }};
     }
     let oldRecording;
+    const fallbackRecordings=new Map();
     async function readRecording(p){
         let record=await library.record(p.recordingKey);
         if(!record && legacyRecording){
@@ -299,10 +303,30 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 if(!exact.every(Boolean))return;
             }catch{ return; }
             signal.throwIfAborted();
+            if(refreshRecording && record.planKey!==p.key){
+                fallbackRecordings.set(p,record);
+                return;
+            }
             slots[p.anchor].resolve(recordingTrack(p,record,true));
             recorded.add(p.anchor);
         }));
         return recorded;
+    }
+    async function recoverOldRecordings(error){
+        if(!fallbackRecordings.size || signal.aborted)throw error;
+        // Let successful extraction batches publish before recovering the rest.
+        await prepareAudio;
+        await Promise.all([...fallbackRecordings].map(async ([p,record])=>{
+            const slot=slots[p.anchor];
+            if(slot.state)return;
+            const available=await Promise.all(record.chunks.map((_,i)=>{
+                const hash=record.hashes[i];
+                return hash && library.clip(hash);
+            })).then(clips=>clips.every(Boolean),()=>false);
+            signal.throwIfAborted();
+            if(available)slot.resolve(recordingTrack(p,record));
+        }));
+        if(slots.some(slot=>!slot.state))throw error;
     }
     function group(anchor){
         const slot=slots[anchor];
@@ -316,7 +340,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         const prepared=await Promise.allSettled(pages.map(async p=>{
             const slot=slots[p.anchor];
             slot.queue=audioQueue(runtime);
-            slot.chunks=await storySpeechChunks(result[p.anchor],cfg.maxChars,slot.queue,library);
+            slot.chunks=await storySpeechChunks(result[p.anchor],cfg,slot.queue,library);
             if(!slot.chunks.length)throw new Error('第 '+(p.anchor+1)+' 段没有可朗读文本。');
             if(comfy){slot.batchAudio=[];slot.hashes=[];}
         }));
@@ -341,7 +365,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         prepareAudio=prepareAudio.then(()=>stageAudio(ordered,result)).catch(error=>{
             for(const {anchor} of pages){slots[anchor].reject(error);mark(anchor,'合成未完成');}
         });
-    }},signal)).then(()=>prepareAudio);
+    }},signal)).then(()=>prepareAudio).catch(recoverOldRecordings);
     complete.catch(error=>{slots.forEach((slot,i)=>{
         if(!slot.state){mark(i,'提取未完成');slot.reject(error);}
     });});

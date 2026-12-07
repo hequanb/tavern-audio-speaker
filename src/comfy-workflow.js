@@ -112,10 +112,16 @@ function withVoxDefaultReference(flow) {
 
 function usesVoxCPM(settings,cfg) {
     if(cfg.engine==='fish')return false;
-    if(settings.transport!=='comfy')return /^voxcpm2$/iu.test(settings.model || '');
+    const isVoxCPM2=name=>typeof name==='string' && /(?:^|[/\\])voxcpm2$/iu.test(name.trim());
+    if(settings.transport!=='comfy')return isVoxCPM2(settings.model);
     const flow=cfg.forWholeRound ? cfg.roundWorkflow : cfg.speechWorkflow || cfg.roundWorkflow;
-    return Boolean(flow?.output && Object.values(reachableWorkflow(flow)).some(node=>
-        /^RunningHub_VoxCPM_(?:Generate|MultiSpeaker(?:_ListReference)?)$/u.test(node.class_type)));
+    if(!flow?.output)return false;
+    const graph=reachableWorkflow(flow);
+    return Object.values(graph).some(node=>{
+        if(!/^RunningHub_VoxCPM_(?:Generate|MultiSpeaker(?:_ListReference)?)$/u.test(node.class_type))return false;
+        const loader=graph[node.inputs.model?.[0]];
+        return loader?.class_type==='RunningHub_VoxCPM_LoadModel' && isVoxCPM2(loader.inputs.model_name);
+    });
 }
 
 function wholeWorkflowReferences(flow) {
@@ -197,6 +203,12 @@ function workflowGraph(flow,values) {
     return graph;
 }
 
+function voxMeetingScriptLine(line){
+    // A literal [spkN] inside a line would start another turn in the node.
+    const text=line.text.replace(/\[(spk\d+)\]/giu,'［$1］').replace(/[\r\n]+/gu,' ');
+    return '[spk'+line.slot+']'+text;
+}
+
 // An opaque mixed track has no speaker timestamps. Keep the boundaries in the
 // VoxCPM graph and join contiguous turns with silence before its output node.
 function spaceVoxMeetingTurns(graph,id,lines){
@@ -207,7 +219,7 @@ function spaceVoxMeetingTurns(graph,id,lines){
             runs.push({controls:new Map(),text:[],pause:line.pauseBeforeMs});
         const run=runs.at(-1);
         run.controls.set(line.slot,line.control);
-        run.text.push('[spk'+line.slot+']'+line.text.replace(/[\r\n]+/gu,' '));
+        run.text.push(voxMeetingScriptLine(line));
     }
     if(!runs.length || (runs.length===1 && [...runs[0].controls.values()].every(control=>control===undefined)))return;
     const original=graph[id];
@@ -352,8 +364,9 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
             const acceptsRefs=wholeWorkflowReferences(flow);
             for(const role of round.cast)cast.push({...role,file:acceptsRefs?await referenceFile(role.profile):''});
             values.script=round.lines.map(l=>{
-                const text=fishRound?l.fishScript || fishText(l.text,cast[l.slot-1].tags,l.tone):l.text;
-                return (fishRound?'[speaker_'+l.slot+']: ':'[spk'+l.slot+']')+text.replace(/[\r\n]+/gu,' ');
+                if(!fishRound)return voxMeetingScriptLine(l);
+                const text=l.fishScript || fishText(l.text,cast[l.slot-1].tags,l.tone);
+                return '[speaker_'+l.slot+']: '+text.replace(/[\r\n]+/gu,' ');
             }).join('\n');
             values.speakers=cast.map((r,i)=>'[spk'+(i+1)+']'+r.control).join('\n');
             values.dialogue=JSON.stringify(round.lines.map(l=>({...l,voice:cast[l.slot-1].profile.voice||'',reference:cast[l.slot-1].file})));
@@ -469,8 +482,9 @@ async function wholeMeetingClip(plan,runtime){
         }
         speakers.push(row.turnSpeaker ?? id);
         const slot=roles.get(id),profile=cast[slot-1].profile;
-        lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:plainSpeechText(row.text),anchor:row.anchor,
-            fishScript:plainSpeechText(row.tts?.text),
+        const marked=plainSpeechText(row.tts?.text);
+        lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:marked || plainSpeechText(row.text),anchor:row.anchor,
+            fishScript:marked,
             control:speechDirection(row,profile,settings,roundConfig,row.language || profile.language)});
     }
     if(!lines.length)throw new Error('这一轮没有可合成的发言。');

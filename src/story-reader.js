@@ -460,6 +460,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         async prepare(rows,signal,processing,roundId,sessionId,archiveId,profiles,whole){
             const cfg=configPanel.config(), selected=settings();
             if(whole && (selected.transport!=='comfy' || !cfg.roundWorkflow))throw new Error('请先启用 ComfyUI 工作流并导入整轮多人工作流。');
+            if(whole)cfg.voxPerformance=usesVoxCPM(selected,{...cfg,forWholeRound:true});
             const planKey=await meetingProgressKey(rows,archiveId),archiveKey=(whole?'whole-':'')+planKey;
             const runtime={library,settings:selected,cfg,key:key(selected),signal,getContext,secret:configPanel.secret,archiveKey:planKey,profiles,runAudio:runMeetingAudio,
                 onExtract:(matched,total)=>liveStatus(sessionId,'extracting',{roundId,message:'正在分析本轮发言，已匹配档案 '+matched+' / '+total+'。'})};

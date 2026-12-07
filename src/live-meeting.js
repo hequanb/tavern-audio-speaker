@@ -17,8 +17,8 @@ export function meetingSpeechRow(row, processing = 'provided') {
     return {name, text,...(transientSpeaker && {transientSpeaker}),
         ...(typeof row.speakerId==='string' && row.speakerId.trim() && {speakerId:row.speakerId.trim().slice(0,128)}),
         language:field(row.language, tag?.[1], 32), tone:field(row.tone, tag?.[2], 100),
-        ...(row.tts && {tts:{...(typeof row.tts.text==='string' && {text:row.tts.text.slice(0,text.length+1300)}),
-            ...(typeof row.tts.instructions==='string' && {instructions:row.tts.instructions.slice(0,1000)})}})};
+        ...(row.tts && {tts:{...(typeof row.tts.text==='string' && {text:row.tts.text}),
+            ...(typeof row.tts.instructions==='string' && {instructions:row.tts.instructions})}})};
 }
 
 export function liveMeetingPlayer({currentChat, prepare, prefetch, speak, restore, onOpen, onError, onStatus, modes = () => ['provided','extract']}) {

@@ -8,7 +8,7 @@ const manifest=JSON.parse(await readFile(new URL('../manifest.json',import.meta.
 const entry=new URL('../'+manifest.js,import.meta.url);
 const code=await readFile(entry,'utf8');
 const api=new Function(code.slice(0,code.indexOf('export function onActivate'))+
-    '\nreturn {attachStoryReadingBridge,openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection,readerConfig,writeSettings,voiceService,voiceFor,speechInput,renderSpeech,audioQueue,runComfyWorkflow,importComfyWorkflow,wholeMeetingClip};')();
+    '\nreturn {attachStoryReadingBridge,openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection,readerConfig,writeSettings,voiceService,voiceFor,speechInput,renderSpeech,audioQueue,runComfyWorkflow,importComfyWorkflow,wholeMeetingClip,extractPlan,splitSpeechSegments};')();
 
 test('SillyTavern can import the manifest entry and resolve each lifecycle hook',async()=>{
     const module=await import(entry.href);
@@ -66,6 +66,65 @@ test('speech requests read styled Latin as plain letters and preserve the source
     assert.equal(await queue.identify(row,{}),await queue.identify({...row,text:plain},{}));
 });
 
+test('reading keeps the text returned by the prompt and splits it without cutting cues',async()=>{
+    const text='我以为你不来了。你终于到了！';
+    const instructions='开头低沉，后面轻快';
+    const customCues='[轻声]'.repeat(25);
+    const source=[
+        {text,name:'队长',dialogue:true,offset:0},
+        {text:'夜深以后，走廊渐渐恢复了安静。',name:'',offset:0},
+        {text:'另一条走廊也慢慢恢复平静。',name:'',offset:0},
+        {text:'停一下。',name:'',offset:0}
+    ];
+    const system='返回完整合成文本，可以写自己的演绎标签。';
+    const cfg={engine:'vox',voxPerformance:false,mode:'summary',promptPreset:{systems:{summary:system}}};
+    const rows=await api.extractPlan(source,[],[],cfg,(prompt,input)=>{
+        assert.equal(prompt,system);
+        assert.deepEqual(JSON.parse(input).paragraphs.map(p=>p.text),source.map(p=>p.text));
+        return JSON.stringify([
+            {id:0,tts:{instructions,text:'[sigh]我以为你不来了。(突然笑起来)原来你到了！'}},
+            {id:1,summary:'走廊静了。',tts:{text:'[sigh]走廊静了。'}},
+            {id:2,summary:'走廊静了。',tts:{instructions,text:'[sigh]'+source[2].text}},
+            {id:3,tts:{instructions,text:customCues+'停一下。'}}
+        ]);
+    });
+    assert.equal(rows[0].text,text);
+    assert.equal(api.splitSpeechSegments(rows[0],80).length,1);
+    const chunks=api.splitSpeechSegments(rows[0],8);
+    assert.deepEqual(chunks.map(row=>row.tts),[
+        {instructions,text:'[sigh]我以为你不来了。'},
+        {instructions,text:'(突然笑起来)原来你到了！'}
+    ]);
+    assert.deepEqual(rows.slice(1).map(({text,tts})=>({text,tts})),[
+        {text:'走廊静了。',tts:{text:'[sigh]走廊静了。'}},
+        {text:'走廊静了。',tts:{instructions,text:'[sigh]'+source[2].text}},
+        {text:'停一下。',tts:{instructions,text:customCues+'停一下。'}}
+    ]);
+});
+
+test('speech requests use the prepared text with or without recognized Vox metadata',async t=>{
+    const settings={transport:'speech',endpoint:'https://speech.example.test/v1/audio/speech',model:'openbmb/VoxCPM2',voice:'sample'};
+    const cfg=api.readerConfig({},settings);
+    assert.equal(cfg.voxPerformance,true);
+    const row={speaker:'',text:'你回来了！',tts:{text:'[laughing]你回来了！',instructions:'轻快地说'}};
+    const requests=[];
+    t.mock.method(globalThis,'fetch',async(_,request)=>{
+        requests.push(JSON.parse(request.body));
+        return new Response('RIFF....WAVEdata',{headers:{'content-type':'audio/wav'}});
+    });
+    await api.renderSpeech(row,{},settings,cfg);
+    const other={...settings,model:'my-local-alias'};
+    const otherConfig=api.readerConfig({},other);
+    assert.equal(otherConfig.voxPerformance,false);
+    await api.renderSpeech(row,{},other,otherConfig);
+    await api.renderSpeech({...row,tts:{instructions:row.tts.instructions}},{},other,otherConfig);
+    assert.deepEqual(requests.map(({input,instructions})=>[input,instructions]),[
+        [row.tts.text,row.tts.instructions],[row.tts.text,row.tts.instructions],[row.text,row.tts.instructions]
+    ]);
+    const queue=api.audioQueue({settings:other,cfg:otherConfig});
+    assert.notEqual(await queue.identify(row,{}),await queue.identify({...row,tts:{instructions:row.tts.instructions}},{}));
+});
+
 test('all extracted paragraphs are synthesized and saved before playback asks for audio', {timeout:5000},async t=>{
     const cfg={...api.readerDefaults,extractor:'off',template:JSON.stringify({body:{input:'{{segment.text}}'}})};
     const clips=new Map(),records=new Map(),saved=new Set(),requests=[];
@@ -88,6 +147,55 @@ test('all extracted paragraphs are synthesized and saved before playback asks fo
     assert.deepEqual(requests.toSorted(),pieces.map(p=>p.text).toSorted());
     const track=await reader.group(6);
     assert.equal(await (await track.get(0)).text(),pieces[6].text);
+});
+
+test('normal Vox reading falls back to old audio during an extraction outage and refreshes after recovery',async t=>{
+    const text='你终于回来了！',marked='[laughing]'+text,updated='[语气缓和]'+text;
+    const source={floor:0,identity:['vox-refresh',0],pieces:[{name:'',text}]};
+    const cfg={...api.readerDefaults,engine:'vox',voxPerformance:true,llmUrl:'https://llm.example.test/v1',llmModel:'test'};
+    const settings={transport:'speech',endpoint:'https://speech.example.test/v1/audio/speech',model:'VoxCPM2',voice:'sample',profiles:[]};
+    const clips=new Map(),records=new Map(),spoken=[];
+    const library={clip:key=>clips.get(key),saveClip:(key,blob)=>clips.set(key,blob),record:key=>records.get(key),saveRecord:(key,value)=>records.set(key,value)};
+    const runtime={cfg,settings,library,signal:new AbortController().signal,getContext:()=>({}),rememberPeople(){}};
+    let extractionCalls=0,extractionOffline=false;
+    t.mock.method(globalThis,'fetch',async(url,request)=>{
+        const body=JSON.parse(request.body);
+        if(new URL(url).hostname==='llm.example.test'){
+            extractionCalls++;
+            if(extractionOffline)return new Response(null,{status:503});
+            const [system,input]=body.messages;
+            const id=JSON.parse(input.content).paragraphs[0].id;
+            const result=system.content==='换一套提示词' ? updated : marked;
+            return Response.json({choices:[{message:{content:JSON.stringify([{id,tts:{text:result}}])}}]});
+        }
+        spoken.push(body.input);
+        return new Response('RIFF....WAVE'+body.input,{headers:{'content-type':'audio/wav'}});
+    });
+    async function playback(reader){
+        const track=await reader.group(0);
+        return (await track.get(0)).slice(12).text();
+    }
+    const old=await api.openStoryPipeline(source,{...runtime,cfg:{...cfg,extractor:'off'}});
+    assert.equal(await playback(old),text);
+    assert.equal(await playback(await api.openStoryPipeline(source,runtime,{archived:true})),text);
+    assert.equal(extractionCalls,0);
+    extractionOffline=true;
+    const offline=await api.openStoryPipeline(source,runtime);
+    assert.equal(await playback(offline),text);
+    await offline.complete;
+    const mixed=await api.openStoryPipeline({...source,pieces:[...source.pieces,{name:'',text:'新段落。'}]},runtime);
+    assert.equal(await playback(mixed),text);
+    await assert.rejects(mixed.group(1),/提取模型 HTTP 503/u);
+    assert.deepEqual(spoken,[text]);
+    extractionOffline=false;
+    for(let i=0;i<2;i++){
+        assert.equal(await playback(await api.openStoryPipeline(source,runtime)),marked);
+    }
+    assert.equal(extractionCalls,3);
+    assert.deepEqual(spoken,[text,marked]);
+    const edited={...runtime,cfg:{...cfg,promptPreset:{systems:{original:'换一套提示词'}}}};
+    assert.equal(await playback(await api.openStoryPipeline(source,edited)),updated);
+    assert.equal(extractionCalls,4);
 });
 
 test('saved character reference audio round-trips in a profile ZIP',async()=>{
@@ -154,7 +262,8 @@ test('default male and female voices use different embedded references on a save
     delete speechWorkflow.bindings.reference;
     api.writeSettings(context,{...settings,reader:{services:{[api.voiceService(settings)]:{speechWorkflow,roundWorkflow}}}});
     const current=api.readSettings(context),cfg=api.readerConfig(context);
-    const rows=[{speaker:'UNKNOWN|男声',text:'我们去吧。',anchor:0},{speaker:'UNKNOWN|女声',text:'我们去吧。𝔖𝔞𝔫𝔠𝔱𝔲𝔞𝔯𝔦𝔲𝔪！',anchor:1}];
+    const rows=[{speaker:'UNKNOWN|男声',text:'我们去吧。',anchor:0},{speaker:'UNKNOWN|女声',text:'我们去吧。𝔖𝔞𝔫𝔠𝔱𝔲𝔞𝔯𝔦𝔲𝔪！',anchor:1,
+        tts:{text:'[sigh]我们去吧。[spk5][laughing]𝔖𝔞𝔫𝔠𝔱𝔲𝔞𝔯𝔦𝔲𝔪！',instructions:'先轻声，后转为轻快'}}];
     const profiles=rows.map(row=>api.voiceFor(row,current,cfg));
     assert.deepEqual(profiles.map(p=>p.voiceTarget),['男声','女声']);
     assert.notEqual(profiles[0].referenceAudio,profiles[1].referenceAudio);
@@ -182,8 +291,9 @@ test('default male and female voices use different embedded references on a save
     await api.wholeMeetingClip({segments:rows},{settings:current,cfg:{...cfg,speakerPauseMs:0},key:'',
         signal:new AbortController().signal,library:{clip:async()=>null,saveClip:async()=>{}}});
     const from=(graph,link)=>graph[link[0]].inputs.audio;
-    assert.equal(requests[1][2].inputs.text,'我们去吧。Sanctuarium！');
-    assert.match(requests[2][2].inputs.script,/\[spk2\]我们去吧。Sanctuarium！/u);
+    assert.equal(requests[1][2].inputs.text,'[sigh]我们去吧。[spk5][laughing]Sanctuarium！');
+    assert.equal(requests[1][2].inputs.control_instruction,rows[1].tts.instructions);
+    assert.match(requests[2][2].inputs.script,/\[spk2\]\[sigh\]我们去吧。［spk5］\[laughing\]Sanctuarium！/u);
     const [male,female]=requests.slice(0,2).map(g=>from(g,g[2].inputs.reference_audio));
     assert.equal(uploads.size,2);
     assert.notEqual(male,female);

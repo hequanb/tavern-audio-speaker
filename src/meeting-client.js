@@ -148,8 +148,8 @@ export function openMeetingTTS(host, {onStatus=()=>{},readProfiles}={}) {
                 ...(typeof speakerId==='string' && {speakerId}),
                 ...(typeof language==='string' && {language}),
                 ...(typeof tone==='string' && {tone}),
-                ...(tts && {tts:{...(typeof tts.text==='string' && {text:tts.text.slice(0,text.length+1300)}),
-                    ...(typeof tts.instructions==='string' && {instructions:tts.instructions.slice(0,1000)})}})
+                ...(tts && {tts:{...(typeof tts.text==='string' && {text:tts.text}),
+                    ...(typeof tts.instructions==='string' && {instructions:tts.instructions})}})
             }));
             if(archiveId!==undefined && (typeof archiveId!=='string' || !archiveId || archiveId.length>200))throw new TypeError('存档轮次编号无效。');
             if(resume)resumes.set(roundId,{length:speech.length,autoplay,wholeRound});

@@ -37,7 +37,7 @@ const voiceTargetCues={
 
 function parseVoiceDraft(raw,inputs,engine='vox'){
     const g=JSON.parse(String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,''));
-    const tts=speechTts(g?.tts,inputs.sampleText || '',engine);
+    const tts=speechTts(g?.tts);
     const draftedDescription=typeof g?.description==='string' ? g.description.trim() : '';
     const draftedTone=typeof g?.dailyTone==='string' ? g.dailyTone.trim() : '';
     if(!tts?.instructions && (!draftedDescription || (engine==='fish' && !draftedTone)))
