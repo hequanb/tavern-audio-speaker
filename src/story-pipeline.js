@@ -1,3 +1,21 @@
+function storyMessageIdentity(chat,message,floor){
+    const swipe=message.swipe_id || 0;
+    const sent=message.send_date || message.swipe_info?.[swipe]?.send_date;
+    return [chat,message.node || (sent ? ['sent',message.name || '',sent] : floor),swipe,'story'];
+}
+
+async function legacyStoryProgress(source,library){
+    const [chat,id,swipe]=source.identity;
+    if(!Array.isArray(id) || !source.raw)return;
+    const fingerprint=await readingHash(source.raw);
+    for(const floor of [source.floor,source.floor+1,source.floor-1]){
+        if(floor<0)continue;
+        const identity=[chat,floor,swipe,'story'];
+        const progress=await library.record('progress-'+await readingHash(identity));
+        if(progress?.source===fingerprint)return {identity,progress};
+    }
+}
+
 // Stable paragraph identities stay on the device. Reading order and DOM elements
 // are reconstructed from the current floor, including after an insertion.
 async function storyParagraphs(source,cfg) {
@@ -51,7 +69,8 @@ async function loadReadingPlan(source,runtime,signal) {
     const paragraphs=allParagraphs.filter(p=>!runtime.recorded?.has(p.anchor));
     if(!paragraphs.length)return [];
     const units=allParagraphs.flatMap(p=>p.units);
-    const records=await Promise.all(paragraphs.map(p=>library.record(p.key)));
+    const records=await Promise.all(paragraphs.map(async p=>await library.record(p.key) ||
+        (p.legacy && await library.record(p.legacy.key))));
     signal.throwIfAborted();
     let ctx,offline;
     try{ctx=getContext();}catch(error){offline=error;}
@@ -210,7 +229,11 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     const {cfg,library,signal}=runtime;
     const refreshRecording=cfg.extractor!=='off' && cfg.llmUrl && cfg.llmModel;
     runtime={...runtime,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
-    const paragraphs=await storyParagraphs(source,cfg);
+    const [paragraphs,legacy]=await Promise.all([storyParagraphs(source,cfg),legacyStoryProgress(source,library)]);
+    if(legacy){
+        const old=await storyParagraphs({...source,identity:legacy.identity},cfg);
+        paragraphs.forEach((p,i)=>{p.legacy=old[i];});
+    }
     signal.throwIfAborted();
     const slots=paragraphs.map(()=>{
         let resolve,reject;
@@ -226,15 +249,24 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     function track(p,slot){
         const {queue,chunks}=slot;
         mark(p.anchor,'合成中');
-        const jobs=slot.batchAudio || chunks.map((row,i)=>queue.get(i,row));
-        slot.batchAudio=null;
         const hashes={};
+        let checkpoint=Promise.resolve();
+        const jobs=(slot.batchAudio || chunks.map((row,i)=>queue.get(i,row))).map((job,i)=>job.then(async clip=>{
+            hashes[i]=slot.hashes?.[i] ?? queue.hash(i);
+            // Commit each playable clip before handing it to playback. Other clips may be interrupted.
+            const write=checkpoint.then(()=>{
+                signal.throwIfAborted();
+                return library.saveRecord(p.recordingKey,{chunks,hashes:{...hashes},...(cfg.voxPerformance && {voxPerformance:true}),
+                    ...(refreshRecording && {planKey:p.key})});
+            });
+            checkpoint=write.catch(()=>{});
+            await write;
+            return clip;
+        }));
+        slot.batchAudio=null;
         function release(i){jobs[i]=null;queue.release(i);}
         const saved=Promise.all(jobs).then(async()=>{
             signal.throwIfAborted();
-            chunks.forEach((_,i)=>{hashes[i]=slot.hashes?.[i] ?? queue.hash(i);});
-            await library.saveRecord(p.recordingKey,{chunks,hashes,...(cfg.voxPerformance && {voxPerformance:true}),
-                ...(refreshRecording && {planKey:p.key})});
             if(cfg.maxFiles || cfg.maxMiB){
                 const retained=await library.record(p.recordingKey);
                 if(Object.keys(retained?.hashes||{}).length!==chunks.length){mark(p.anchor,'录音待补齐');return;}
@@ -255,6 +287,15 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     const fallbackRecordings=new Map();
     async function readRecording(p){
         let record=await library.record(p.recordingKey);
+        if(!record && p.legacy){
+            const old=await library.record(p.legacy.recordingKey);
+            if(old?.chunks?.length){
+                signal.throwIfAborted();
+                record={...old};
+                if(old.planKey===p.legacy.key)record.planKey=p.key;
+                await library.saveRecord(p.recordingKey,record);
+            }
+        }
         if(!record && legacyRecording){
             oldRecording??=legacyRecording();
             const legacy=await oldRecording;
@@ -287,18 +328,18 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         return recordingTrack(p,record);
     }
     async function reuseRecordings(){
-        const queue=audioQueue(runtime),recorded=new Set();
+        const queue=audioQueue(runtime),recorded=new Set(),partial=new Set();
         const legacyVoxQueue=cfg.voxPerformance && audioQueue({...runtime,cfg:{...cfg,voxPerformance:false}});
         await Promise.all(paragraphs.map(async p=>{
             let record;
             try{
                 record=await readRecording(p);
-                if(!record?.chunks?.length)return;
+                if(!record?.chunks?.length || !Object.values(record.hashes || {}).some(Boolean))return;
                 const previous=legacyVoxQueue && !record.voxPerformance;
                 const expected=previous ? legacyVoxQueue : queue;
                 const exact=await Promise.all(record.chunks.map(async(row,i)=>{
                     const hash=record.hashes?.[i];
-                    return hash===await expected.identify(row) && (!previous || Boolean(await library.clip(hash)));
+                    return hash ? hash===await expected.identify(row) && (!previous || Boolean(await library.clip(hash))) : !previous;
                 }));
                 if(!exact.every(Boolean))return;
             }catch{ return; }
@@ -307,9 +348,17 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 fallbackRecordings.set(p,record);
                 return;
             }
-            slots[p.anchor].resolve(recordingTrack(p,record,true));
+            if(record.chunks.every((_,i)=>record.hashes[i])){
+                slots[p.anchor].resolve(recordingTrack(p,record,true));
+            }else{
+                slots[p.anchor].chunks=record.chunks.map(row=>({...row,anchor:p.anchor}));
+                partial.add(p);
+            }
             recorded.add(p.anchor);
         }));
+        const ordered=paragraphs.filter(p=>partial.has(p) && p.anchor>=startAnchor)
+            .concat(paragraphs.filter(p=>partial.has(p) && p.anchor<startAnchor));
+        if(ordered.length)await stageAudio(ordered);
         return recorded;
     }
     async function recoverOldRecordings(error){
@@ -340,7 +389,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         const prepared=await Promise.allSettled(pages.map(async p=>{
             const slot=slots[p.anchor];
             slot.queue=audioQueue(runtime);
-            slot.chunks=await storySpeechChunks(result[p.anchor],cfg,slot.queue,library);
+            slot.chunks??=await storySpeechChunks(result[p.anchor],cfg,slot.queue,library);
             if(!slot.chunks.length)throw new Error('第 '+(p.anchor+1)+' 段没有可朗读文本。');
             if(comfy){slot.batchAudio=[];slot.hashes=[];}
         }));

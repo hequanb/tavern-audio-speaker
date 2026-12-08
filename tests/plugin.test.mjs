@@ -8,7 +8,7 @@ const manifest=JSON.parse(await readFile(new URL('../manifest.json',import.meta.
 const entry=new URL('../'+manifest.js,import.meta.url);
 const code=await readFile(entry,'utf8');
 const api=new Function(code.slice(0,code.indexOf('export function onActivate'))+
-    '\nreturn {attachStoryReadingBridge,openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection,readerConfig,writeSettings,voiceService,voiceFor,speechInput,renderSpeech,audioQueue,runComfyWorkflow,importComfyWorkflow,wholeMeetingClip,extractPlan,splitSpeechSegments};')();
+    '\nreturn {attachStoryReadingBridge,openStoryPipeline,publishedStory,readerDefaults,readProfileSettings,exportProfileSettings,voicePresets,attachVoiceFields,resolveVoicePreset,saveVoicePreset,readSettings,voiceDesignDirection,readerConfig,writeSettings,voiceService,voiceFor,speechInput,renderSpeech,audioQueue,runComfyWorkflow,importComfyWorkflow,wholeMeetingClip,extractPlan,splitSpeechSegments,storyMessageIdentity,readingHash};')();
 
 test('SillyTavern can import the manifest entry and resolve each lifecycle hook',async()=>{
     const module=await import(entry.href);
@@ -147,6 +147,67 @@ test('all extracted paragraphs are synthesized and saved before playback asks fo
     assert.deepEqual(requests.toSorted(),pieces.map(p=>p.text).toSorted());
     const track=await reader.group(6);
     assert.equal(await (await track.get(0)).text(),pieces[6].text);
+});
+
+test('returning to an interrupted paragraph reuses its LLM plan and playable clip', {timeout:5000},async t=>{
+    const cfg={...api.readerDefaults,llmUrl:'https://llm.example.test/v1',llmModel:'fixture',maxChars:10,concurrency:1};
+    const settings={transport:'speech',endpoint:'https://speech.example.test/v1/audio/speech',model:'fixture',voice:'fixture',profiles:[]};
+    const original='第一句话。第二句话。第三句话。', newText='新楼到了。';
+    const message={name:'林舟',send_date:'2026-12-08T05:01:02.345Z',mes:original};
+    const oldFloor=(floor)=>({floor,identity:api.storyMessageIdentity('switch',message,floor),raw:message.mes,
+        pieces:[{name:'林舟',text:original}]});
+    const source=oldFloor(1), moved=oldFloor(0);
+    const nextSource={floor:1,identity:api.storyMessageIdentity('switch',{send_date:'2026-12-08T05:01:20.000Z'},1),
+        pieces:[{name:'',text:newText}]};
+    const clips=new Map(),records=new Map(),extractions=[],speech=[];
+    const library={clip:key=>clips.get(key),saveClip:(key,blob)=>clips.set(key,blob),record:key=>records.get(key),
+        saveRecord:(key,value)=>records.set(key,structuredClone(value))};
+    const controller=new AbortController(), blocked=Promise.withResolvers();
+    t.mock.method(globalThis,'fetch',async(url,request)=>{
+        const body=JSON.parse(request.body);
+        if(new URL(url).hostname==='llm.example.test'){
+            const {paragraphs}=JSON.parse(body.messages[1].content);
+            extractions.push(paragraphs.map(p=>p.text).join(''));
+            const content=JSON.stringify(paragraphs.map(p=>({id:p.id,speaker:p.speaker,tone:'第 '+extractions.length+' 次提取'})));
+            return Response.json({choices:[{message:{content}}]});
+        }
+        speech.push(body.input);
+        if(speech.length===2 && request.signal===controller.signal){
+            blocked.resolve();
+            return new Promise((_,reject)=>request.signal.addEventListener('abort',()=>reject(request.signal.reason),{once:true}));
+        }
+        return new Response('RIFF....WAVE'+body.input,{headers:{'content-type':'audio/wav'}});
+    });
+    const runtime={cfg,settings,library,getContext:()=>({}),rememberPeople(){}};
+    const open=(floor,signal=new AbortController().signal,options={},voices=settings)=>
+        api.openStoryPipeline(floor,{...runtime,settings:voices,signal},options);
+    const first=await (await open(source,controller.signal)).group(0);
+    const heard=await (await first.get(0)).text();
+    await blocked.promise;
+    controller.abort();
+    await (await (await open(nextSource)).group(0)).get(0);
+    const stored=await (await open(moved,undefined,{archived:true})).group(0);
+    assert.equal(await (await stored.get(0)).text(),heard);
+    const profiles=[{name:'林舟',aliases:[],roleNotes:'新楼补充了人物资料'}];
+    const replay=await (await open(moved,undefined,{},{...settings,profiles})).group(0);
+    assert.equal(await (await replay.get(0)).text(),heard);
+    await replay.get(replay.chunks.length-1);
+    assert.deepEqual(extractions,[original,newText]);
+    assert.equal(speech.filter(line=>'RIFF....WAVE'+line===heard).length,1);
+    // An old version stored this floor's recording and playback position under its number.
+    const legacyIdentity=['older-install',4,0,'story'];
+    const legacy={...source,floor:4,identity:legacyIdentity};
+    const track=await (await open(legacy)).group(0);
+    const legacyClip=await (await track.get(0)).text();
+    await track.get(track.chunks.length-1);
+    await library.saveRecord('progress-'+await api.readingHash(legacyIdentity),{anchor:0,source:await api.readingHash(legacy.raw)});
+    const migrated={...moved,floor:3,identity:api.storyMessageIdentity('older-install',message,3)};
+    const before=[extractions.length,speech.length];
+    const recovered=await (await open(migrated,undefined,{archived:true})).group(0);
+    assert.equal(await (await recovered.get(0)).text(),legacyClip);
+    const shiftedAgain=await (await open({...migrated,floor:1})).group(0);
+    assert.equal(await (await shiftedAgain.get(0)).text(),legacyClip);
+    assert.deepEqual([extractions.length,speech.length],before);
 });
 
 test('normal Vox reading falls back to old audio during an extraction outage and refreshes after recovery',async t=>{

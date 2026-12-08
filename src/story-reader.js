@@ -67,12 +67,19 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             pieces=storyPieces(c.root,msg.mes);
         }
         if(!pieces.length)throw new Error('本楼尚无可朗读正文。');
-        return {floor:c.floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:[chat,msg.node||c.floor,msg.swipe_id||0,'story']};
+        return {floor:c.floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:storyMessageIdentity(chat,msg,c.floor)};
     }
     function current(s){
-        const msg=latestMessage(s.source.floor);
-        return active===s && !s.controller.signal.aborted && chatId()===s.source.identity[0] &&
-            msg?.mes===s.source.raw && (msg?.swipe_id||0)===s.source.swipe && s.control.root.isConnected;
+        const {source}=s,chat=chatId();
+        if(active!==s || s.controller.signal.aborted || chat!==source.identity[0] || !s.control.root.isConnected)return false;
+        const identity=JSON.stringify(source.identity);
+        const same=(message,floor)=>message?.mes===source.raw && JSON.stringify(storyMessageIdentity(chat,message,floor))===identity;
+        if(same(latestMessage(source.floor),source.floor))return true;
+        if(typeof source.identity[1]==='number')return false;
+        const floor=getContext().chat.findIndex(same);
+        if(floor<0)return false;
+        source.floor=floor;
+        return true;
     }
     function rememberPeople(rows){
         const list=[...settings().profiles];
@@ -165,7 +172,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         const msg=chat[floor];
         const pieces=publishedStory(msg.mes);
         if(!pieces.length)return;
-        const source={floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:[chatId(),msg.node||floor,msg.swipe_id||0,'story']};
+        const source={floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:storyMessageIdentity(chatId(),msg,floor)};
         const controller=new AbortController(),selected=settings();
         const job={source,controller,runAudio:s.rt.runAudio,options:JSON.stringify([s.cfg,selected])};
         ahead=job;
@@ -197,7 +204,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         try{
             s.progressKey='progress-'+await readingHash(source.identity);
             s.sourceHash=await readingHash(source.raw);
-            const saved=restore && await library.record(s.progressKey);
+            const saved=restore && (await library.record(s.progressKey) || (await legacyStoryProgress(source,library))?.progress);
             if(!current(s))return;
             const a=saved && saved.source===s.sourceHash ? saved.anchor : s.target ?? (follow?atLine(c,source.pieces,true):0);
             if(restore && saved)source.pieces[a]?.element.scrollIntoView({block:'center'});
