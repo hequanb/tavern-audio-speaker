@@ -7,19 +7,72 @@ function builtinWorkflowSettings(settings,connection,workflows) {
     return {reader:{...reader,services:{...reader.services,[id]:service}}};
 }
 
+function voxWorkflowVariants(workflows) {
+    return Object.fromEntries(Object.entries(workflows).map(([slot,{name,graph}])=>{
+        function variant(optimized) {
+            const copy=structuredClone(graph);
+            for(const node of Object.values(copy))
+                if(node.class_type==='RunningHub_VoxCPM_LoadModel')node.inputs.optimize=optimized;
+            const file=name.replace(/(?:-10步编译)?-API\.json$/u,optimized?'-10步编译-API.json':'-API.json');
+            return importComfyWorkflow(copy,file);
+        }
+        return [slot,{standard:variant(false),compiled:variant(true)}];
+    }));
+}
+
+function installedVoxWorkflow(flow,variants) {
+    if(!flow)return '';
+    for(const [mode,stock] of Object.entries(variants)){
+        if(flow.name!==stock.name || flow.output!==stock.output || JSON.stringify(flow.graph)!==JSON.stringify(stock.graph))continue;
+        const bindings=withVoxDefaultReference(flow).bindings;
+        const expected=withVoxDefaultReference(stock).bindings;
+        if(Object.keys(bindings).length===Object.keys(expected).length &&
+            Object.entries(expected).every(([key,value])=>bindings[key]===value))return mode;
+    }
+    return '';
+}
+
 function attachWorkflowEditor(panel,getContext,onChange,workflows) {
     const doc=panel.ownerDocument, block=doc.createElement('details');
-    block.innerHTML='<summary>ComfyUI 工作流</summary><p>自有 ComfyUI 也可使用内置工作流。下方按钮只补齐当前连接空缺的项目。想换自己的工作流，可选择 JSON 并保存对应一项。复杂画布请在 ComfyUI 选「导出（API）」。</p>';
+    block.innerHTML='<summary>ComfyUI 工作流</summary><p>工作流按当前连接保存。自定义工作流可以在对应栏目导入 ComfyUI 的 API 格式 JSON。</p>';
     panel.querySelector('[data-field="saveConnection"]').after(block);
     const install=doc.createElement('button'),installStatus=doc.createElement('p');
     install.type='button';install.className='menu_button';
-    installStatus.setAttribute('role','status');block.append(install,installStatus);
+    const voxVariants=voxWorkflowVariants(workflows);
+    const voxOptions=doc.createElement('div'), label=doc.createElement('label'), mode=doc.createElement('select');
+    label.textContent='VoxCPM2 内置工作流版本';mode.className='text_pole';
+    const names={standard:'标准版',compiled:'编译加速版'};
+    const empty=new Option('请选择版本','');empty.disabled=true;mode.add(empty);
+    for(const [id,title] of Object.entries(names))mode.add(new Option(title,id));
+    const help=doc.createElement('p');help.className='aistudio-reading-hint';
+    help.textContent='标准版适合首次使用。编译加速版首次可能较慢，后续再比较速度。遇到编译或显存错误，可切回标准版。应用范围为朗读、设计样音和整轮多人，保留自定义工作流。';
+    label.append(mode);voxOptions.append(label,help);
+    mode.onchange=()=>{install.disabled=!mode.value;installStatus.textContent='';};
+    installStatus.setAttribute('role','status');block.append(voxOptions,install,installStatus);
     install.onclick=()=>{
         try{
             const ctx=getContext(),s=readSettings(ctx);
             if(s.transport!=='comfy')throw new Error('请先保存 ComfyUI 连接。');
-            writeSettings(ctx,builtinWorkflowSettings(s,s,workflows));onChange();reload();
-            diagnosticEvent('preset','ok');installStatus.textContent='已补齐当前方案的内置工作流。';
+            let update,message;
+            if(readerConfig(ctx).engine==='fish'){
+                update=builtinWorkflowSettings(s,s,workflows);
+                message='已补齐当前方案的内置工作流。';
+            }else{
+                const selected=mode.value;
+                if(!Object.hasOwn(names,selected))return;
+                const reader=s.reader || {},id=voiceService(s),service={...reader.services?.[id]};
+                let custom=0;
+                for(const [slot,variants] of Object.entries(voxVariants)){
+                    const current=service[slot];
+                    if(current && !installedVoxWorkflow(current,variants)){custom++;continue;}
+                    service[slot]=structuredClone(variants[selected]);
+                }
+                if(custom===Object.keys(voxVariants).length){installStatus.textContent='当前三项都是自定义工作流。';return;}
+                update={reader:{...reader,services:{...reader.services,[id]:service}}};
+                message='已应用'+names[selected]+(custom?'，已保留 '+custom+' 项自定义工作流。':'。');
+            }
+            writeSettings(ctx,update);onChange();reload();
+            diagnosticEvent('preset','ok');installStatus.textContent=message;
         }catch(error){diagnosticError('preset',error);installStatus.textContent=error.message;}
     };
     const editors=[];
@@ -77,9 +130,14 @@ function attachWorkflowEditor(panel,getContext,onChange,workflows) {
         editors.push(()=>show(readerConfig(getContext())[slot]));
     }
     function reload(){
-        const settings=readSettings(getContext());
-        installStatus.textContent='';block.hidden=settings.transport!=='comfy';
-        install.textContent=readerConfig(getContext()).engine==='fish'?'补齐 Fish FP8 逐句和整轮工作流':'补齐 VoxCPM2 三套工作流';
+        const ctx=getContext(),settings=readSettings(ctx),config=readerConfig(ctx,settings);
+        const fish=config.engine==='fish';
+        installStatus.textContent='';block.hidden=settings.transport!=='comfy';voxOptions.hidden=fish;
+        install.textContent=fish?'补齐 Fish FP8 逐句和整轮工作流':'应用所选 VoxCPM2 工作流';
+        const service=settings.reader?.services?.[voiceService(settings)] || {};
+        const installed=new Set(Object.entries(voxVariants).map(([slot,variants])=>installedVoxWorkflow(service[slot],variants)).filter(Boolean));
+        mode.value=installed.size>1?'':([...installed][0] || 'standard');
+        install.disabled=!fish && !mode.value;
         editors.forEach(f=>f());
     }
     reload();return {reload};

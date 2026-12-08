@@ -313,6 +313,84 @@ test('voice design uses the voice description and omits raw drafting notes',()=>
 });
 
 
+test('workflow picker switches installed Vox presets and preserves imported workflows on the selected connection',async t=>{
+    class FixtureElement {
+        constructor(type){this.type=type;this.children=[];}
+        append(...children){this.children.push(...children);}
+        add(option){this.append(option);}
+        replaceChildren(){this.children=[];}
+        setAttribute(){}
+    }
+    const {attachWorkflowEditor}=new Function('Option',code.slice(0,code.indexOf('export function onActivate'))+
+        '\nreturn {attachWorkflowEditor};')(class {constructor(label,value){this.textContent=label;this.value=value;}});
+    const workflows={};
+    for(const [slot,title] of [['speechWorkflow','朗读'],['designWorkflow','声音设计'],['roundWorkflow','整轮多人']]){
+        const name='VoxCPM2-'+title+'-API.json';
+        workflows[slot]={name,graph:JSON.parse(await readFile(new URL('../comfyui/workflows/'+name,import.meta.url),'utf8'))};
+    }
+    const ctx={extensionSettings:{},saveSettingsDebounced(){}};
+    const connection={transport:'comfy',model:'VoxCPM2',endpoint:'http://127.0.0.1:8189'};
+    const serviceId=api.voiceService(connection);
+    const imported=api.importComfyWorkflow(structuredClone(workflows.designWorkflow.graph),workflows.designWorkflow.name);
+    imported.graph[2].inputs.seed=23;
+    const speech=api.importComfyWorkflow(workflows.speechWorkflow.graph,workflows.speechWorkflow.name);
+    api.writeSettings(ctx,{...connection,reader:{services:{[serviceId]:{speechWorkflow:speech,designWorkflow:imported},
+        unrelated:{roundWorkflow:imported}}}});
+    let block,changes=0;
+    const panel={ownerDocument:{createElement:type=>new FixtureElement(type)},querySelector:()=>({after(node){block=node;}})};
+    const editor=attachWorkflowEditor(panel,()=>ctx,()=>{changes++;},workflows);
+    const submitted=[];
+    t.mock.method(globalThis,'fetch',async(url,request)=>{
+        const {origin,pathname}=new URL(url);
+        assert.equal(origin,connection.endpoint);
+        if(pathname==='/prompt'){
+            submitted.push(JSON.parse(request.body).prompt);
+            return Response.json({prompt_id:'fixture'});
+        }
+        if(pathname==='/history/fixture')return Response.json({fixture:{outputs:{3:{audio:[{filename:'clip.wav'}]}}}});
+        assert.equal(pathname,'/view');
+        return new Response('fixture audio');
+    });
+    async function speak(){
+        const flow=api.readerConfig(ctx).speechWorkflow;
+        await api.runComfyWorkflow(flow,{settings:api.readSettings(ctx),profile:{voice:'fixture.wav'},text:'雨停了。',tone:'轻声'});
+    }
+    const [options,button,status]=block.children;
+    const picker=options.children[0].children[0];
+    assert.equal(picker.value,'standard');
+    assert.ok(picker.children.some(option=>option.textContent==='编译加速版'));
+    picker.value='compiled';picker.onchange();button.onclick();
+    let current=api.readSettings(ctx);
+    let service=current.reader.services[serviceId];
+    assert.equal(current.endpoint,connection.endpoint);
+    assert.equal(picker.value,'compiled');
+    assert.equal(changes,1);
+    assert.match(status.textContent,/已应用编译加速版.*保留 1 项/u);
+    assert.deepEqual(service.designWorkflow,imported);
+    assert.deepEqual(current.reader.services.unrelated,{roundWorkflow:imported});
+    assert.equal(service.speechWorkflow.graph[1].inputs.optimize,true);
+    assert.equal(service.roundWorkflow.graph[1].inputs.optimize,true);
+    assert.equal(service.speechWorkflow.graph[2].inputs.inference_steps,10);
+    assert.equal(api.readerConfig(ctx).speechWorkflow.bindings.reference,JSON.stringify(['4','audio']));
+    assert.equal(workflows.speechWorkflow.graph[1].inputs.optimize,false);
+    await speak();
+    editor.reload();
+    assert.equal(picker.value,'compiled');
+    picker.value='standard';picker.onchange();button.onclick();
+    service=api.readSettings(ctx).reader.services[serviceId];
+    assert.equal(service.speechWorkflow.graph[1].inputs.optimize,false);
+    assert.equal(service.roundWorkflow.graph[1].inputs.optimize,false);
+    assert.deepEqual(service.designWorkflow,imported);
+    await speak();
+    assert.deepEqual(submitted.map(graph=>[graph[1].inputs.optimize,graph[2].inputs.inference_steps]),[[true,10],[false,10]]);
+    api.writeSettings(ctx,{engineMode:'fish',model:'Fish S2-Pro FP8'});
+    editor.reload();
+    assert.equal(options.hidden,true);
+    assert.match(button.textContent,/补齐 Fish/u);
+    button.onclick();
+    assert.equal(api.readerConfig(ctx).speechWorkflow.graph[2].class_type,'FishS2VoiceCloneTTS');
+});
+
 test('default male and female voices use different embedded references on a saved stock Vox workflow',async t=>{
     const context={extensionSettings:{},saveSettingsDebounced(){}};
     const settings={transport:'comfy',endpoint:'http://127.0.0.1:8189',model:'VoxCPM2',voice:'tavern-narrator.wav',
