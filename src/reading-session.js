@@ -559,7 +559,11 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
         const result={...row,language:supplied.language || row.language,tone:supplied.tone || row.tone};
         const explicit=speechTts(supplied.tts);
         const tts={...row.tts,...explicit};
-        if(supplied.tone && !explicit?.instructions)delete tts.instructions;
+        if(explicit?.text && !explicit.segments)delete tts.segments;
+        if(supplied.tone && !explicit?.instructions){
+            delete tts.instructions;
+            if(tts.segments && !explicit?.segments)tts.segments=tts.segments.map(({text})=>({text}));
+        }
         result.tts=speechTts(tts);
         if(savedPlan && row.voiceGuide){
             const actor=(row.speakerId && settings.profiles.find(p=>p.actorId===row.speakerId)) || findProfile(settings.profiles,row.speaker);

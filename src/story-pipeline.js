@@ -1,16 +1,65 @@
-function storyMessageIdentity(chat,message,floor){
+const storyExtraKey='tavernAudioSpeaker';
+const storyIdPattern=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
+
+function storyStamp(message,swipe=message.swipe_id || 0){
+    const value=message.swipe_info?.[swipe]?.extra?.[storyExtraKey] ??
+        (swipe===(message.swipe_id || 0) ? message.extra?.[storyExtraKey] : undefined);
+    return typeof value?.floorId==='string' && storyIdPattern.test(value.floorId) &&
+        typeof value?.replyId==='string' && storyIdPattern.test(value.replyId) ? value : null;
+}
+
+function storyLegacyIdentity(chat,message,floor){
     const swipe=message.swipe_id || 0;
     const sent=message.send_date || message.swipe_info?.[swipe]?.send_date;
     return [chat,message.node || (sent ? ['sent',message.name || '',sent] : floor),swipe,'story'];
 }
 
+function storyMessageIdentity(chat,message,floor){
+    const stamp=storyStamp(message);
+    return stamp ? [chat,['floor',stamp.floorId],stamp.replyId,'story'] : storyLegacyIdentity(chat,message,floor);
+}
+
+// Both hosts mirror the selected swipe's extra on the message itself.
+function captureStoryStamp(context,message){
+    const swipe=message.swipe_id || 0;
+    const existing=storyStamp(message,swipe);
+    const count=message.swipes?.length || 1;
+    const others=Array.from({length:count},(_,i)=>storyStamp(message,i));
+    const group=others.find(Boolean);
+    const duplicate=existing && others.slice(0,swipe).some(stamp=>stamp?.floorId===existing.floorId && stamp.replyId===existing.replyId);
+    if(existing && !duplicate)return {stamp:existing};
+    const save=context.saveChat || context.saveChatConditional;
+    if(typeof save!=='function')return {};
+    const stamp={floorId:existing?.floorId || group?.floorId || crypto.randomUUID(),replyId:crypto.randomUUID()};
+    const previous=message.extra?.[storyExtraKey];
+    const extra={...message.extra,[storyExtraKey]:stamp};
+    const infos=Array.isArray(message.swipe_info) ? [...message.swipe_info] : [];
+    const oldInfo=infos[swipe];
+    infos[swipe]={...oldInfo,extra:{...(oldInfo?.extra || message.extra),[storyExtraKey]:stamp}};
+    message.extra=extra;
+    message.swipe_info=infos;
+    const ready=Promise.resolve().then(()=>save.call(context)).catch(error=>{
+        if(infos[swipe]?.extra?.[storyExtraKey]===stamp){
+            if(oldInfo?.extra && Object.hasOwn(oldInfo.extra,storyExtraKey))
+                infos[swipe].extra[storyExtraKey]=oldInfo.extra[storyExtraKey];
+            else delete infos[swipe].extra[storyExtraKey];
+        }
+        if(message.extra?.[storyExtraKey]===stamp){
+            if(previous===undefined)delete message.extra[storyExtraKey];
+            else message.extra[storyExtraKey]=previous;
+        }
+        throw error;
+    });
+    return {stamp,ready};
+}
+
 async function legacyStoryProgress(source,library){
-    const [chat,id,swipe]=source.identity;
-    if(!Array.isArray(id) || !source.raw)return;
+    const [chat,id,swipe]=source.legacyIdentity || source.identity;
+    if(!source.raw || (!source.legacyIdentity && !Array.isArray(id)))return;
     const fingerprint=await readingHash(source.raw);
-    for(const floor of [source.floor,source.floor+1,source.floor-1]){
-        if(floor<0)continue;
-        const identity=[chat,floor,swipe,'story'];
+    const identities=[...(source.legacyIdentity ? [source.legacyIdentity] : []),
+        ...[source.floor,source.floor+1,source.floor-1].filter(floor=>floor>=0).map(floor=>[chat,floor,swipe,'story'])];
+    for(const identity of identities){
         const progress=await library.record('progress-'+await readingHash(identity));
         if(progress?.source===fingerprint)return {identity,progress};
     }
@@ -227,11 +276,27 @@ function enqueueStoryAudioBatches(pages,slots,runtime,startAnchor){
 
 async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,onMark,legacyRecording}={}) {
     const {cfg,library,signal}=runtime;
+    const archive=source.archive && library.saveStoryArchive ? source.archive : null;
     const refreshRecording=cfg.extractor!=='off' && cfg.llmUrl && cfg.llmModel;
-    runtime={...runtime,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
+    const staged=new Map(), records={}, legacyRecordings=new Set();
+    let stagedBytes=0, tooLarge=false, archiveChanged=false;
+    const limit=cfg.maxMiB ? cfg.maxMiB*1048576 : Infinity;
+    const audioLibrary=archive ? {...library,
+        clip:key=>staged.get(key) || library.clip(key),
+        saveClip(key,blob){
+            if(tooLarge || staged.has(key))return;
+            stagedBytes+=blob.size;
+            if(stagedBytes>limit){tooLarge=true;staged.clear();}
+            else staged.set(key,blob);
+        }
+    } : library;
+    runtime={...runtime,library:audioLibrary,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
+    if(archive)await library.pinStory(archive.key,signal);
+    const archivedRows=archive && await library.readStoryArchive(archive.key,cfg.mode);
     const [paragraphs,legacy]=await Promise.all([storyParagraphs(source,cfg),legacyStoryProgress(source,library)]);
-    if(legacy){
-        const old=await storyParagraphs({...source,identity:legacy.identity},cfg);
+    const former=legacy?.identity || source.legacyIdentity;
+    if(former){
+        const old=await storyParagraphs({...source,identity:former},cfg);
         paragraphs.forEach((p,i)=>{p.legacy=old[i];});
     }
     signal.throwIfAborted();
@@ -251,13 +316,15 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         mark(p.anchor,'合成中');
         const hashes={};
         let checkpoint=Promise.resolve();
+        const paragraphRecord=()=>({chunks,hashes:{...hashes},...(cfg.voxPerformance && {voxPerformance:true}),
+            ...(refreshRecording && {planKey:p.key})});
         const jobs=(slot.batchAudio || chunks.map((row,i)=>queue.get(i,row))).map((job,i)=>job.then(async clip=>{
             hashes[i]=slot.hashes?.[i] ?? queue.hash(i);
+            if(archive)return clip;
             // Commit each playable clip before handing it to playback. Other clips may be interrupted.
             const write=checkpoint.then(()=>{
                 signal.throwIfAborted();
-                return library.saveRecord(p.recordingKey,{chunks,hashes:{...hashes},...(cfg.voxPerformance && {voxPerformance:true}),
-                    ...(refreshRecording && {planKey:p.key})});
+                return library.saveRecord(p.recordingKey,paragraphRecord());
             });
             checkpoint=write.catch(()=>{});
             await write;
@@ -267,15 +334,22 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         function release(i){jobs[i]=null;queue.release(i);}
         const saved=Promise.all(jobs).then(async()=>{
             signal.throwIfAborted();
-            if(cfg.maxFiles || cfg.maxMiB){
+            if(archive){
+                records[p.recordingKey]=paragraphRecord();
+                archiveChanged=true;
+                mark(p.anchor,'已生成');
+                return;
+            }
+            if(cfg.maxMiB){
                 const retained=await library.record(p.recordingKey);
                 if(Object.keys(retained?.hashes||{}).length!==chunks.length){mark(p.anchor,'录音待补齐');return;}
             }else chunks.forEach((_,i)=>release(i));
             mark(p.anchor,'已存录音');
         });
+        slot.saved=saved;
         saved.catch(()=>mark(p.anchor,'合成未完成'));
         return {chunks,async get(i){
-            const clip=jobs[i] ? await jobs[i] : (hashes[i] && await library.clip(hashes[i])) || await queue.get(i,chunks[i]);
+            const clip=jobs[i] ? await jobs[i] : (hashes[i] && await audioLibrary.clip(hashes[i])) || await queue.get(i,chunks[i]);
             if(i===chunks.length-1)await saved;
             return clip;
         },release(i){
@@ -286,14 +360,17 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     let oldRecording;
     const fallbackRecordings=new Map();
     async function readRecording(p){
+        if(archivedRows?.[p.recordingKey])return {...archivedRows[p.recordingKey],hashes:{...archivedRows[p.recordingKey].hashes}};
         let record=await library.record(p.recordingKey);
+        if(archive && record?.chunks?.length)legacyRecordings.add(p.recordingKey);
         if(!record && p.legacy){
             const old=await library.record(p.legacy.recordingKey);
             if(old?.chunks?.length){
                 signal.throwIfAborted();
                 record={...old};
                 if(old.planKey===p.legacy.key)record.planKey=p.key;
-                await library.saveRecord(p.recordingKey,record);
+                if(archive)legacyRecordings.add(p.legacy.recordingKey);
+                else await library.saveRecord(p.recordingKey,record);
             }
         }
         if(!record && legacyRecording){
@@ -318,7 +395,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
             queue??=audioQueue(runtime);
             const restored=await queue.get(i,chunks[i]);
             record.hashes[i]=queue.hash(i);
-            await library.saveRecord(p.recordingKey,record);
+            if(!archive)await library.saveRecord(p.recordingKey,record);
             return restored;
         },release(i){queue?.release(i);}};
     }
@@ -339,7 +416,13 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 const expected=previous ? legacyVoxQueue : queue;
                 const exact=await Promise.all(record.chunks.map(async(row,i)=>{
                     const hash=record.hashes?.[i];
-                    return hash ? hash===await expected.identify(row) && (!previous || Boolean(await library.clip(hash))) : !previous;
+                    if(!hash)return !previous;
+                    if(hash!==await expected.identify(row))return false;
+                    if((previous || archive) && !await library.clip(hash)){
+                        if(previous)return false;
+                        delete record.hashes[i];
+                    }
+                    return true;
                 }));
                 if(!exact.every(Boolean))return;
             }catch{ return; }
@@ -349,6 +432,10 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 return;
             }
             if(record.chunks.every((_,i)=>record.hashes[i])){
+                if(archive){
+                    records[p.recordingKey]=record;
+                    if(!archivedRows?.[p.recordingKey])archiveChanged=true;
+                }
                 slots[p.anchor].resolve(recordingTrack(p,record,true));
             }else{
                 slots[p.anchor].chunks=record.chunks.map(row=>({...row,anchor:p.anchor}));
@@ -418,5 +505,20 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     complete.catch(error=>{slots.forEach((slot,i)=>{
         if(!slot.state){mark(i,'提取未完成');slot.reject(error);}
     });});
-    return {group,complete,observe(fn){listener=fn;slots.forEach((slot,i)=>{if(slot.state)fn(i,slot.state);});}};
+    const archiveResult=archive && !archived ? complete.then(async()=>{
+        await Promise.all(slots.map(slot=>slot.saved));
+        if(!archiveChanged || Object.keys(records).length!==paragraphs.length)return;
+        if(tooLarge)return 'oversize';
+        signal.throwIfAborted();
+        const result=await library.saveStoryArchive({replyKey:archive.key,mode:cfg.mode,records,staged,legacyRecordings,
+            valid:archive.valid},{maxReplies:cfg.maxFiles,maxMiB:cfg.maxMiB});
+        if(result==='saved'){
+            staged.clear();
+            paragraphs.forEach(p=>mark(p.anchor,'已存录音'));
+        }
+        return result;
+    }).catch(error=>{
+        if(!signal.aborted){diagnosticError('storage',error);return 'failed';}
+    }) : Promise.resolve();
+    return {group,complete,archiveResult,observe(fn){listener=fn;slots.forEach((slot,i)=>{if(slot.state)fn(i,slot.state);});}};
 }

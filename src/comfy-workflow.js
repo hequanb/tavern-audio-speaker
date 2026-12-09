@@ -468,7 +468,7 @@ async function wholeMeetingClip(plan,runtime){
     const roundConfig={...cfg,forWholeRound:true};
     roundConfig.voxPerformance=usesVoxCPM(settings,roundConfig);
     const cast=[],lines=[],roles=new Map(),speakers=[];
-    for(const row of plan.segments){
+    for(const row of plan.segments.flatMap(speechSynthesisRows)){
         const preset=speakerPreset(row.speaker);
         let id;
         if(preset)id='preset:'+preset.id;

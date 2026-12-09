@@ -1,4 +1,5 @@
 import { meetingProfiles } from './meeting-profiles.js';
+import { speechTts } from './reading-plan.js';
 export function sameOriginTavernEvents(target,origin){
     try{
         if(target?.location.origin!==origin)return null;
@@ -148,8 +149,7 @@ export function openMeetingTTS(host, {onStatus=()=>{},readProfiles}={}) {
                 ...(typeof speakerId==='string' && {speakerId}),
                 ...(typeof language==='string' && {language}),
                 ...(typeof tone==='string' && {tone}),
-                ...(tts && {tts:{...(typeof tts.text==='string' && {text:tts.text}),
-                    ...(typeof tts.instructions==='string' && {instructions:tts.instructions})}})
+                ...(tts && {tts:speechTts(tts)})
             }));
             if(archiveId!==undefined && (typeof archiveId!=='string' || !archiveId || archiveId.length>200))throw new TypeError('存档轮次编号无效。');
             if(resume)resumes.set(roundId,{length:speech.length,autoplay,wholeRound});

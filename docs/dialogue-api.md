@@ -15,6 +15,7 @@ speech.submitRound('example-round-1', [
 ```
 
 - 有结构化配音数据时显式传 `provided`，插件直接采用提交的署名、语言和语气。没固定身份的角色可以用 `UNKNOWN|男声`、`UNKNOWN|女声` 或 `UNKNOWN`。
+- 一个发言内需要分次合成时，可传 `tts.segments` 数组，每项包含 `text` 和可选的 `instructions`。各段沿用同一角色，并按数组顺序朗读。发言锚点仍是这一条。
 - `extract` 是默认处理方式。插件使用自身配置的文本 API 为整轮提取配音信息。可另传 `profiles`，按 `speakerId` 或唯一 `speaker` 关联档案。`currentThought` 可传当场已有的内心活动，供判断语气。
 - `wholeRound: true` 使用已配置的多人工作流生成一条音轨。逐句跟读用 `autoplay: false`，在对应时机调用 `speech.readAnchor(roundId, index)`。`index` 从 0 开始。
 - 重开后续读可传同一 `archiveId` 与 `resume: true`。重新生成的一轮请使用新的 `roundId`。
