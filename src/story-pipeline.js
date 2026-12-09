@@ -67,7 +67,7 @@ async function legacyStoryProgress(source,library){
 
 // Stable paragraph identities stay on the device. Reading order and DOM elements
 // are reconstructed from the current floor, including after an insertion.
-async function storyParagraphs(source,cfg) {
+async function storyParagraphs(source,cfg,profiles=[]) {
     const seen=new Map();
     const fingerprint=[source.identity,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books];
     if(cfg.engine)fingerprint.push(cfg.engine,cfg.voiceDefaults,cfg.voxPerformance,'tts-response-v3');
@@ -75,6 +75,10 @@ async function storyParagraphs(source,cfg) {
     const guidance=extractionOverride(cfg) || cfg.promptPreset?.extraction;
     if(guidance)fingerprint.push(guidance);
     const scope=await readingHash(fingerprint);
+    const attributedScope=cfg.extractor==='off' ? scope : await readingHash([scope,'model-speaker']);
+    const configuredLanguages=cfg.extractor==='off' ? [] : profiles
+        .filter(profile=>profile.language?.trim())
+        .sort((a,b)=>a.name.localeCompare(b.name));
     return Promise.all(source.pieces.map(async(piece,anchor)=>{
         const units=readingUnits([piece]).map(unit=>({...unit,anchor}));
         const before=source.pieces[anchor-1];
@@ -84,7 +88,14 @@ async function storyParagraphs(source,cfg) {
         const occurrence=seen.get(signature)||0;
         seen.set(signature,occurrence+1);
         const id=await readingHash([source.identity,signature,occurrence]);
-        return {anchor,units,previous,text:piece.text,name:piece.name||'',key:'paragraph-'+await readingHash([scope,id]),
+        const keyParts=[piece.name ? attributedScope : scope,id];
+        if(configuredLanguages.length){
+            const material=[piece.name,piece.text,previous].join(' ');
+            const mentioned=configuredLanguages.filter(profile=>[profile.name,...(profile.aliases || [])]
+                .some(name=>name && material.includes(name)));
+            if(mentioned.length)keyParts.push(mentioned.map(({name,language})=>[name,language.trim()]));
+        }
+        return {anchor,units,previous,text:piece.text,name:piece.name||'',key:'paragraph-'+await readingHash(keyParts),
             recordingKey:'recording-'+await readingHash(['paragraph',cfg.mode,id])};
     }));
 }
@@ -112,9 +123,20 @@ function* storyTextBatches(paragraphs,limit) {
     if(batch.length)yield batch;
 }
 
+function storyPlanFingerprint(paragraph,rows,profiles) {
+    const input=[paragraph.people,paragraph.books];
+    const languages=new Map();
+    for(const {speaker,speakerId} of rows){
+        const profile=(speakerId && profiles.find(person=>person.actorId===speakerId)) || findProfile(profiles,speaker);
+        if(profile?.language?.trim())languages.set(profile.name,profile.language.trim());
+    }
+    if(languages.size)input.push([...languages].sort(([a],[b])=>a.localeCompare(b)));
+    return readingHash(input);
+}
+
 async function loadReadingPlan(source,runtime,signal) {
     const {library,settings,cfg,getContext,secret,rememberPeople}=runtime;
-    const allParagraphs=runtime.paragraphs || await storyParagraphs(source,cfg);
+    const allParagraphs=runtime.paragraphs || await storyParagraphs(source,cfg,settings.profiles);
     const paragraphs=allParagraphs.filter(p=>!runtime.recorded?.has(p.anchor));
     if(!paragraphs.length)return [];
     const units=allParagraphs.flatMap(p=>p.units);
@@ -127,6 +149,7 @@ async function loadReadingPlan(source,runtime,signal) {
         await contextForFloor(ctx,source.floor,cfg,units,settings.profiles);
     const explicitBooks=new Set(cfg.books.split('\n').map(line=>line.trim().split('#')[1]).filter(Boolean));
     const result=[],missing=[],hits=[],cachedDossiers=[];
+    const languageProfiles=cfg.extractor==='off' ? [] : settings.profiles;
     function publish(p,rows){
         signal.throwIfAborted();
         result[p.anchor]=rows.map(row=>({...row,anchor:p.anchor}));
@@ -135,14 +158,19 @@ async function loadReadingPlan(source,runtime,signal) {
         const material=[p.name,p.text,p.previous].join(' ');
         p.people=candidates.filter(c=>[c.name,...(c.aliases||[])].some(n=>n && material.includes(n)));
         p.books=books.filter(b=>explicitBooks.has(b.name) || p.people.some(c=>b.name.includes(c.name)));
-        p.fingerprint=await readingHash([p.people,p.books]);
         const cached=records[index];
-        if(cached?.rows?.length && (offline || cached.fingerprint===p.fingerprint)){
+        const formerRows=cached?.rows || [];
+        if(formerRows.length && (offline || cached.fingerprint===await storyPlanFingerprint(p,formerRows,languageProfiles))){
             publish(p,cached.rows);
             hits.push(p);
             cachedDossiers.push(...withCharacterDossiers(result[p.anchor],p.people).filter(row=>row.dossier));
         }
-        else missing.push(p);
+        else {
+            const speakers=new Set(formerRows.map(row=>row.speaker).filter(Boolean));
+            p.planPeople=candidates.filter(person=>p.people.includes(person) ||
+                [person.name,...(person.aliases || [])].some(name=>speakers.has(name)));
+            missing.push(p);
+        }
     }
     if(cachedDossiers.length)rememberPeople(cachedDossiers);
     if(hits.length)await runtime.onBatch?.(hits,result);
@@ -160,8 +188,8 @@ async function loadReadingPlan(source,runtime,signal) {
             let rows;
             if(migrate)rows=old.plan;
             else {
-                const batchUnits=batch.flatMap(({p,units})=>units.map(u=>({...u,previous:p.previous,people:p.people.map(c=>c.name)})));
-                const people=[...new Set(batch.flatMap(({p})=>p.people))].map(({archive,...actor})=>actor);
+                const batchUnits=batch.flatMap(({p,units})=>units.map(u=>({...u,previous:p.previous,people:p.planPeople.map(c=>c.name)})));
+                const people=[...new Set(batch.flatMap(({p})=>p.planPeople))].map(({archive,...actor})=>actor);
                 rows=await extractPlan(batchUnits,people,[...new Set(batch.flatMap(({p})=>p.books))],{...cfg,storyBatch:true,requireAll:true},
                     (system,input)=>readingModel(cfg,secret,system,input,signal));
             }
@@ -172,7 +200,7 @@ async function loadReadingPlan(source,runtime,signal) {
                 if(!last){partial.set(p,saved);return;}
                 partial.delete(p);
                 if(!saved.length)throw new Error('正文提取缺少第 '+(p.anchor+1)+' 段。');
-                await library.saveRecord(p.key,{fingerprint:p.fingerprint,rows:saved});
+                await library.saveRecord(p.key,{fingerprint:await storyPlanFingerprint(p,saved,languageProfiles),rows:saved});
                 publish(p,saved);
             }));
             const finished=batch.filter(entry=>entry.last).map(entry=>entry.p);
@@ -293,10 +321,10 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     runtime={...runtime,library:audioLibrary,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
     if(archive)await library.pinStory(archive.key,signal);
     const archivedRows=archive && await library.readStoryArchive(archive.key,cfg.mode);
-    const [paragraphs,legacy]=await Promise.all([storyParagraphs(source,cfg),legacyStoryProgress(source,library)]);
+    const [paragraphs,legacy]=await Promise.all([storyParagraphs(source,cfg,runtime.settings.profiles),legacyStoryProgress(source,library)]);
     const former=legacy?.identity || source.legacyIdentity;
     if(former){
-        const old=await storyParagraphs({...source,identity:former},cfg);
+        const old=await storyParagraphs({...source,identity:former},cfg,runtime.settings.profiles);
         paragraphs.forEach((p,i)=>{p.legacy=old[i];});
     }
     signal.throwIfAborted();

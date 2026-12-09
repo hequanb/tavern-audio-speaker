@@ -1704,7 +1704,7 @@ function splitSpeechRow(row,limit) {
     });
 }
 
-function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=null) {
+function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=null, storySpeaker=false) {
     const rows = new Map();
     for (const row of answer) {
         if (!Number.isInteger(row?.id) || row.id < 0 || row.id >= units.length || rows.has(row.id)) {
@@ -1713,12 +1713,33 @@ function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=n
         rows.set(row.id, row);
     }
     const known = new Set(candidates.map(person => person.name));
+    const names = storySpeaker ? new Set(candidates.flatMap(person=>[person.name,...(person.aliases || [])])) : known;
     function resolve(unit, row) {
-        const actor = typeof row.speaker === 'string' ? row.speaker.trim().slice(0,64) : '';
-        const named = actor && (known.has(actor) || units.some(u => u.text.includes(actor) || u.name === actor));
-        const anonymous = ['UNKNOWN|男声','UNKNOWN|女声','UNKNOWN'].includes(actor);
-        const dialogue = unit.dialogue || Boolean(actor && actor !== '旁白');
-        let speaker = unit.name || (dialogue ? (anonymous || named ? actor : 'UNKNOWN') : '');
+        const label = typeof row.speaker === 'string' ? row.speaker.trim().slice(0,64) : null;
+        const anonymous = ['UNKNOWN|男声','UNKNOWN|女声','UNKNOWN'].includes(label);
+        const knownLabel = label && (names.has(label) || units.some(u => u.text.includes(label) || u.name === label));
+        // A localized spelling can fall back to the request's candidate reference.
+        // An explicit narrator, unknown speaker, or known name takes priority.
+        const mightNeedRef = label===null || (label && label!=='旁白' && !anonymous && !knownLabel);
+        const referenced = storySpeaker && mightNeedRef && Number.isInteger(row.speakerRef)
+            ? candidates[row.speakerRef] : null;
+        const tts=speechTts(row.tts);
+        const language=String(row.language || '').slice(0,32);
+        const targetLanguage=language.toLowerCase().split('-')[0];
+        // Some providers localize the name and omit the candidate reference.
+        // Fall back to an explicit attribution only if the translated row agrees
+        // with that character's configured language.
+        const attributed = storySpeaker && mightNeedRef && label && unit.name &&
+            targetLanguage && (tts?.text || tts?.segments?.length)
+            ? candidates.find(person=>person.name===unit.name &&
+                person.language?.toLowerCase().split('-')[0]===targetLanguage)
+            : null;
+        const identified = referenced?.language ? referenced : attributed;
+        const actor = identified?.name || label || '';
+        const modelSpeaker = storySpeaker && (label!==null || Boolean(identified));
+        const named = knownLabel || Boolean(identified);
+        const dialogue = (!modelSpeaker && unit.dialogue) || Boolean(actor && actor !== '旁白');
+        let speaker = (!modelSpeaker && unit.name) || (dialogue ? (anonymous || named ? actor : 'UNKNOWN') : '');
         const cast=typeof row.cast==='string' ? row.cast : row.cast?.type;
         if(meeting && (['transient','uncertain'].includes(cast) || (!cast && anonymous))){
             const dossier=candidates.find(c=>(c.name===unit.name || c.signature===unit.name) && c.speakerId===unit.speakerId);
@@ -1729,7 +1750,18 @@ function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=n
         if (/^(?:一个|一名|一位)?(?:陌生|无名|神秘)?(?:男人|男子|男声)$/u.test(speaker)) speaker='UNKNOWN|男声';
         if (/^(?:一个|一名|一位)?(?:陌生|无名|神秘)?(?:女人|女子|女声)$/u.test(speaker)) speaker='UNKNOWN|女声';
         if (/^(?:陌生人|未知|不明声音|某人)$/u.test(speaker)) speaker=anonymous ? actor : 'UNKNOWN';
-        const aliasFor=unit.name && actor !== unit.name && known.has(actor) && !speaker.startsWith('UNKNOWN') ? actor : '';
+        let alias='',aliasFor='';
+        if(modelSpeaker){
+            const proposed=typeof row.alias === 'string' ? row.alias.trim() : '';
+            if(speaker && !speaker.startsWith('UNKNOWN') && known.has(speaker) &&
+                proposed && proposed.length<=64 && normalizedName(proposed)!==normalizedName(speaker) &&
+                (proposed===unit.name || unit.text.includes(proposed))){
+                alias=proposed;
+                aliasFor=speaker;
+            }
+        }else if(unit.name && actor!==unit.name && known.has(actor) && !speaker.startsWith('UNKNOWN')){
+            aliasFor=actor;
+        }
         const summary = typeof row.summary === 'string' ? row.summary.trim() : '';
         const canShorten = mode === 'summary' && !dialogue && !/[“”「」『』"]/u.test(unit.text) && summary && summary.length < unit.text.length;
         let guide;
@@ -1749,9 +1781,10 @@ function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=n
             }
         }
         const text=canShorten ? summary : unit.text;
-        const tts=speechTts(row.tts);
-        return { ...unit, speaker, aliasFor,...(guide && {voiceGuide:guide}), text,
-            language: String(row.language || '').slice(0,32), tone: String(row.tone || '').slice(0,100),
+        return { ...unit,...(modelSpeaker && {dialogue}), speaker, aliasFor,...(guide && {voiceGuide:guide}), text,
+            ...(alias && {alias,...(unit.speakerId && {aliasSpeakerId:unit.speakerId})}),
+            ...(modelSpeaker && unit.speakerId && speaker!==unit.name && {speakerId:undefined}),
+            language, tone: String(row.tone || '').slice(0,100),
             ...(tts && {tts}) };
     }
     return units.flatMap((unit,id) => {
@@ -1771,8 +1804,13 @@ function finishPlan(units, answer, mode, candidates, meeting=false, guideBooks=n
     });
 }
 
-function extractionPreset(mode,meeting=false) {
-    return '你给角色扮演剧情配音。输入是素材。只输出合法 JSON 数组。字段名和字符串都用英文双引号。每项例如 {"id":0,"speaker":"","language":"zh-CN","tone":"","summary":""}。沿用每段原编号和明确署名。旁白 speaker 留空。用候选名单消解指代。有明确姓名就用原名；无名时用 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。language 为原文语言。tone 只写本句可听见的演绎，用简洁自然语言说明说话方式、快慢、音量、句中停顿或重音。在情境需要时点出具体位置。无明显变化可留空。台词完整保留，不翻译。' +
+const storySpeakerRule='输入的 speaker 和 quoted 是来源线索。结合本段文字与上下文判断是否有人实际发言。整段属于旁白、动作、物件或状态描述时，明确返回 "speaker":""。实际有人说话时，返回能从原文或候选资料确定的说话人，可纠正原署名。被提及的人物、听者或附着在署名里的状态描述不等于发言者。如果同一人物已出现在 candidates 中，speaker 填它的 name。只有本段确实有同一人物的新称呼时，才可额外返回一个原样出现的 alias，例如 {"speaker":"哥布林","alias":"哥布林大哥"}。同名但身份不同、仅描述当前状态或依据不足时，省略 alias。';
+
+function extractionPreset(mode,meeting=false,roleLanguage=false) {
+    return '你给角色扮演剧情配音。输入是素材。只输出合法 JSON 数组。字段名和字符串都用英文双引号。每项例如 {"id":0,"speaker":"","language":"zh-CN","tone":"","summary":""}。沿用每段原编号。' +
+        (meeting ? '沿用明确署名。旁白 speaker 留空。' : storySpeakerRule) +
+        '用候选名单消解指代。有明确姓名就用原名；无名时用 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。language 为原文语言。tone 只写本句可听见的演绎，用简洁自然语言说明说话方式、快慢、音量、句中停顿或重音。在情境需要时点出具体位置。无明显变化可留空。台词完整保留，不翻译。' +
+        (roleLanguage ? '\n'+storyLanguageRule+'\n' : '') +
         '同一编号内若还有旁白与未加引号的发言混排，增加 "parts" 数组，每项例如 {"text":"…","speaker":"","language":"zh-CN","tone":"","summary":""}，逐字连续覆盖完整原文。署名或已标成 quoted 的台词保持原样。' +
         (mode === 'summary' ? '仅对确认是纯旁白的段落给出简短忠实摘要。含直接发言或不确定时 summary 留空。' : 'summary 全部留空。')+
         (meeting?'判断路人声线时，先用本人明确的声线目标，再看本人档案性别。只有台词时，区分说话者、听者和被提及者。职业、嗓音高低和对别人的称呼都不足以指定男女声。':'')+
@@ -1787,13 +1825,13 @@ const voxExtractionContract='\n每个实际朗读项给出 "tts" 字段，例如
 const voxInlineRule='tts.text 是完整的 VoxCPM2 合成文本。使用原台词或旁白原文，纯旁白采用 summary 时改用该摘要。按场景可在对应位置少量插入这些标签：'+
     voxInlineTags.map(tag=>'['+tag+']').join('、')+'。不要新增标签、使用圆括号作行内指令或为标签添加空格。除插入标签和把原有半角方括号转为全角外，保留待朗读文字、标点和空白。没有合适的标签时直接返回待朗读文本。';
 
-function voxStoryExtractionPreset(mode) {
+function voxStoryExtractionPreset(mode,roleLanguage=false) {
     return [
         '你给角色扮演剧情配音（适配 VoxCPM2 可控克隆模式）。输入是素材。只输出合法 JSON 数组。字段名和字符串都用英文双引号。每项包含 id、speaker、language、tone、summary 和 tts，混排时可加 parts。',
         '',
         '### 一、角色归属与基础字段',
-        '1. paragraphs 是输入的正文段落。每个输入 id 按原编号返回一次，沿用明确署名。旁白 speaker 填空字符串。',
-        '2. 署名缺失时，用 candidates（人物资料）、本段的 people（匹配的人名）和 previous（前文）辅助判断实际说话的人。previous 仅用于消解指代。确定姓名时填原名，无名时填 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。只有依据明确时才指定男女声。不要将听者、被提及者或其他在场人物当作发言人。',
+        '1. paragraphs 是输入的正文段落。每个输入 id 按原编号返回一次。'+storySpeakerRule,
+        '2. 用 candidates（人物资料）、本段的 people（匹配的人名）和 previous（前文）辅助判断实际说话的人。previous 仅用于消解指代。确定姓名时填原名，无名时填 UNKNOWN|男声、UNKNOWN|女声 或 UNKNOWN。只有依据明确时才指定男女声。不要将听者、被提及者或其他在场人物当作发言人。',
         '3. language 填原文语言代码，如 zh-CN、en、ja。插件按 id 核对待朗读文字。保持台词原样，不翻译，也不将前文或相邻段落的台词移入本段。',
         '4. 同一编号内若有旁白与未加引号的发言混排，可增加 "parts" 数组，每项例如 {"text":"…","speaker":"","language":"zh-CN","tone":"","summary":"","tts":{"instructions":"","text":"…"}}。按顺序拼接各项外层 text 必须逐字等于此段原文，包括标点和空白。已有署名或标为 quoted 的台词保持原样，跳过拆分。同一个人前后语气变化可以留在同一份 tts.text 里，不需要为此拆 parts。',
         mode==='summary'
@@ -1807,6 +1845,7 @@ function voxStoryExtractionPreset(mode) {
         '3. 参考音频负责提供音色。指令只写可听见的演法，如语速、停顿、音量、重音、呼吸、发声动作。省略性别、年龄感、音区、嗓音质感、无声动作、人物背景和台词正文。',
         '4. 使用一行连贯的中文短语，可用逗号分隔，长度目标约为 12 到 35 个汉字。演绎指令放在合法的 JSON 字符串中，字符串内容不加圆括号、重复引号、字段标题或换行。节点会负责加外层圆括号，参考音频和台词由插件另传。',
         '5. tts.text 返回完整的待朗读文字。采用旁白摘要时用 summary 作为底稿，其他情况用原文。需要叹气、笑声等副语言表现时，用 [sigh]、[laughing] 这类方括号标签，放在实际发生的位置。同一段可以放多个标签（这两个只是示例，不限固定名单）。行内 () 目前仅用于显式实验，不要把它当成已经验证的逐句语气控制指令。除插入标签和把原有半角方括号转为全角外，完整保留待朗读文字、标点和空白。',
+        ...(roleLanguage ? [storyLanguageRule] : []),
         '6. 同一个朗读项需要分次合成时，可以给出 tts.segments，按朗读顺序列出每次合成的 text 和可选的 instructions。示例 {"tts":{"segments":[{"text":"我还以为你不来了……","instructions":"低声说，有些失落"},{"text":"太好了！","instructions":"语气转为轻快"}]}}。各段使用同一角色和参考录音，连起来覆盖实际要读的全文。分段用的文字也可以在相应位置加演绎标记。用 tts.segments 时，无须再返回完整 tts.text；某段未写 instructions 时可沿用顶层 tts.instructions。',
         '',
         '### 三、输出示例',
@@ -1823,22 +1862,59 @@ function extractionOverride(settings) {
     return settings.promptPreset?.systems?.[variant];
 }
 
-function extractionSystem(settings) {
+const storyLanguageRule=[
+    '【角色默认语言】先用输出的 speaker 匹配 candidates 中的角色名或别名。匹配角色明确配置了 language 时，speaker 原样复制 candidates 中的 name（保留原字形和简繁），并返回该候选的数字 speakerRef；tts.text 使用该角色的 language；若使用 tts.segments，则每项 text 遵循同一语言。目标语言与原文不同时，把人物说出口的台词译成自然的目标语言，这一条优先于预设中通用的保留原文、禁止翻译和填写原语言要求。输出项的 language 填实际朗读的语言代码，例如 ja、zh-CN。段号、人物标识和用于对齐的 parts[].text 按原来的规则保留。旁白、身份不明或角色未配置 language 时，继续遵循预设的原文或摘要规则。',
+    '逐项核对 tts.text 或 tts.segments[].text 里的台词确实用了目标语言；只改 language 字段或只换简繁体都没有完成翻译。同一批里的角色可以各用自己的语言。',
+    '语言示例仅展示相关字段，实际结果继续按当前预设补齐其他必需字段。候选「竹音」的 language 为 ja、speakerRef 为 0，「许远」的 language 为 en、speakerRef 为 1。三段原文依次是竹音说「请等我一下。」、许远说「我来开门。」和旁白「雨还在下。」。',
+    '[{"id":0,"speaker":"竹音","speakerRef":0,"language":"ja","tts":{"text":"ちょっと待ってください。"}},{"id":1,"speaker":"许远","speakerRef":1,"language":"en","tts":{"text":"I’ll open the door."}},{"id":2,"speaker":"","language":"zh-CN","tts":{"text":"雨还在下。"}}]'
+].join('\n');
+
+function insertStoryLanguageRule(prompt) {
+    if(prompt.includes(storyLanguageRule))return prompt;
+    const lines=prompt.split('\n');
+    const field=/^[ \t]*(?:\d+[.)、][ \t]*|[-*][ \t]+)?[\x60*"“「]*(?:tts\.text|language)\b/iu;
+    const at=lines.findIndex(line=>field.test(line));
+    const insertion=at>=0 && at<lines.length-1 ? at+1 : Math.max(0,at);
+    lines.splice(insertion,0,storyLanguageRule);
+    return lines.join('\n');
+}
+
+function extractionSystem(settings, hasRoleLanguage) {
+    const roleLanguage=settings.storyBatch && !settings.meeting && hasRoleLanguage!==false;
     const override=extractionOverride(settings);
-    if(override)return override;
+    if(override)return roleLanguage && hasRoleLanguage ? insertStoryLanguageRule(override) : override;
     const guidance=settings.promptPreset?.extraction;
     const supplement=guidance?'\n配音方案的本句语气要求：'+guidance:'';
     if(settings.voxPerformance && settings.engine!=='fish' && !settings.meeting)
-        return voxStoryExtractionPreset(settings.mode)+supplement;
+        return voxStoryExtractionPreset(settings.mode,roleLanguage)+supplement;
     const contract=settings.engine==='fish'?fishExtractionContract:settings.voxPerformance?voxExtractionContract+'\n'+voxInlineRule:naturalExtractionContract;
     const maintain=settings.meeting && settings.autoGuide==='on';
     const guideRule=' 对有持续关系且有档案依据的 recurring 发言者，可在其首项附声音设定，结构例如 {"voiceGuide":{"voiceTarget":"…","basis":"…","description":"…","dailyTone":"…"}}。第一项 voiceTarget 为女声、男声、中性声线或未指定。优先沿用本人明确的 voiceTarget，其次参考明确的性别或声线资料。缺少依据时保留未指定。basis 须逐字引用本人的 profile、roleNotes 或 worldbook 的短句。description 先写已知声线，再把性格、身份与说话习惯转成音区、质感、语速或停顿；低音区与沙哑只修饰已知的声线。dailyTone 描述日常表演。当前心声和本轮情绪只用于逐句 tone，不作长期依据。手工设定、路人、证据不足者省略 voiceGuide。';
     const storyRule=settings.storyBatch?' 每项独立按 id 返回。previous 是该段的前文，只用来消解指代。people 是匹配这段的人物。请勿把前文或另一段台词写入本段。':'';
-    return extractionPreset(settings.mode,settings.meeting)+storyRule+(maintain?guideRule:'')+contract+supplement;
+    return extractionPreset(settings.mode,settings.meeting,roleLanguage)+storyRule+(maintain?guideRule:'')+contract+supplement;
 }
 
 function voxDailyTone(value='') {
     return value.trim().replace(/^用自然的[男女]声说话，语速适中。$/u,'自然地说话，语速适中');
+}
+
+function parseConsecutiveExtractionArrays(json) {
+    if(!json.startsWith('['))return;
+    const arrays=[];
+    let depth=0,start=0;
+    for(const {0:token,index} of json.matchAll(/"(?:[^"\\]|\\[\s\S])*"|[\[\]]/gu)){
+        if(token==='['){
+            if(depth===0 && index!==start)return;
+            depth++;
+        }else if(token===']' && --depth===0){
+            const end=index+1;
+            arrays.push(JSON.parse(json.slice(start,end)));
+            const remaining=json.slice(end).trimStart();
+            if(!remaining)return arrays.flat();
+            if(!remaining.startsWith('['))return;
+            start=json.length-remaining.length;
+        }
+    }
 }
 
 async function extractPlan(sourceUnits, candidates, books, settings, runModel) {
@@ -1855,25 +1931,38 @@ async function extractPlan(sourceUnits, candidates, books, settings, runModel) {
     const {voiceDefaults}=settings;
     const omitTimbre=({voiceGuide,...actor})=>actor.voiceStyle
         ? {...actor,voiceStyle:voxDailyTone(actor.voiceStyle)} : actor;
-    const promptActors=settings.voxPerformance ? candidates.map(omitTimbre) : candidates;
+    const storySpeaker=Boolean(settings.storyBatch && !settings.meeting);
+    const promptActors=candidates.map((actor,speakerRef)=>{
+        const data=settings.voxPerformance ? omitTimbre(actor) : actor;
+        return storySpeaker && actor.language ? {...data,speakerRef} : data;
+    });
     const promptDefaults=settings.voxPerformance && voiceDefaults
         ? Object.fromEntries(Object.entries(voiceDefaults).map(([id,actor])=>[id,omitTimbre(actor)])) : voiceDefaults;
     const input = JSON.stringify({ candidates:promptActors, worldbook:books,...(promptDefaults && {defaultVoices:promptDefaults}), paragraphs: units.map((u,id) => ({ id, text:u.text, speaker:u.name,...(u.speakerId && {speakerId:u.speakerId}), quoted:u.dialogue,
         ...(u.previous && {previous:u.previous}),...(u.people && {people:u.people}) })) });
     const maintain=settings.meeting && settings.autoGuide==='on';
-    const raw = await runModel(extractionSystem(settings), input);
-    const json=String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,'');
+    const raw = await runModel(extractionSystem(settings,promptActors.some(actor=>actor.language)), input);
+    let json=String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,'');
+    if(/^\[(?:\s|\\[nrt])*\{(?:\s|\\[nrt])*\\"/u.test(json)){
+        // Some responses escape the whole array as a JSON string and omit the outer quotes.
+        const escaped=json.replace(/[\u0000-\u001f]/gu,ch=>JSON.stringify(ch).slice(1,-1));
+        try{json=JSON.parse('"'+escaped+'"').trim();}catch{ /* Keep the original text for validation. */ }
+    }
     let answer;
     try{answer=JSON.parse(json);}catch(error){
         // Match complete quoted strings first so their contents stay verbatim.
         const repaired=json.replace(/"(?:[^"\\]|\\[\s\S])*"|([,{]\s*)([A-Za-z_][A-Za-z0-9_]*)(?=\s*:)/gu,
             (match,prefix,key)=>key ? prefix+'"'+key+'"' : match);
-        if(repaired===json)throw error;
-        answer=JSON.parse(repaired);
+        if(repaired!==json){
+            try{answer=JSON.parse(repaired);}catch{ /* Check for consecutive arrays below. */ }
+        }
+        if(answer===undefined)answer=parseConsecutiveExtractionArrays(repaired);
+        if(answer===undefined)throw error;
     }
     if (!Array.isArray(answer)) throw new Error('提取模型没有返回段落数组。');
     if (settings.requireAll && answer.length!==units.length) throw new Error('提取模型返回的段落数与本轮原文不一致。');
-    return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null);
+    return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null,
+        storySpeaker);
 }
 
 function emptyStoryArchive(){
@@ -3711,6 +3800,7 @@ async function contextForFloor(context, floor, cfg, units, profiles) {
             person.profile={...archive,...(person.gender && {gender:person.gender}),...(local?.personalityOverride && {personality:local.personalityOverride})};
         }
         if(local?.roleNotes)person.roleNotes=local.roleNotes;
+        if(local?.language?.trim())person.language=local.language.trim();
         if(local?.voiceGuide?.description)person.voiceGuide=local.voiceGuide.description;
         if(local?.instructions)person.voiceStyle=local.instructions.slice(0,240);
         if(cfg.engine==='fish' && roleFishTags(local).length)person.fishTags=roleFishTags(local);
@@ -4123,7 +4213,7 @@ async function legacyStoryProgress(source,library){
 
 // Stable paragraph identities stay on the device. Reading order and DOM elements
 // are reconstructed from the current floor, including after an insertion.
-async function storyParagraphs(source,cfg) {
+async function storyParagraphs(source,cfg,profiles=[]) {
     const seen=new Map();
     const fingerprint=[source.identity,cfg.mode,cfg.extractor,cfg.llmUrl,cfg.llmModel,cfg.actorPath,cfg.books];
     if(cfg.engine)fingerprint.push(cfg.engine,cfg.voiceDefaults,cfg.voxPerformance,'tts-response-v3');
@@ -4131,6 +4221,10 @@ async function storyParagraphs(source,cfg) {
     const guidance=extractionOverride(cfg) || cfg.promptPreset?.extraction;
     if(guidance)fingerprint.push(guidance);
     const scope=await readingHash(fingerprint);
+    const attributedScope=cfg.extractor==='off' ? scope : await readingHash([scope,'model-speaker']);
+    const configuredLanguages=cfg.extractor==='off' ? [] : profiles
+        .filter(profile=>profile.language?.trim())
+        .sort((a,b)=>a.name.localeCompare(b.name));
     return Promise.all(source.pieces.map(async(piece,anchor)=>{
         const units=readingUnits([piece]).map(unit=>({...unit,anchor}));
         const before=source.pieces[anchor-1];
@@ -4140,7 +4234,14 @@ async function storyParagraphs(source,cfg) {
         const occurrence=seen.get(signature)||0;
         seen.set(signature,occurrence+1);
         const id=await readingHash([source.identity,signature,occurrence]);
-        return {anchor,units,previous,text:piece.text,name:piece.name||'',key:'paragraph-'+await readingHash([scope,id]),
+        const keyParts=[piece.name ? attributedScope : scope,id];
+        if(configuredLanguages.length){
+            const material=[piece.name,piece.text,previous].join(' ');
+            const mentioned=configuredLanguages.filter(profile=>[profile.name,...(profile.aliases || [])]
+                .some(name=>name && material.includes(name)));
+            if(mentioned.length)keyParts.push(mentioned.map(({name,language})=>[name,language.trim()]));
+        }
+        return {anchor,units,previous,text:piece.text,name:piece.name||'',key:'paragraph-'+await readingHash(keyParts),
             recordingKey:'recording-'+await readingHash(['paragraph',cfg.mode,id])};
     }));
 }
@@ -4168,9 +4269,20 @@ function* storyTextBatches(paragraphs,limit) {
     if(batch.length)yield batch;
 }
 
+function storyPlanFingerprint(paragraph,rows,profiles) {
+    const input=[paragraph.people,paragraph.books];
+    const languages=new Map();
+    for(const {speaker,speakerId} of rows){
+        const profile=(speakerId && profiles.find(person=>person.actorId===speakerId)) || findProfile(profiles,speaker);
+        if(profile?.language?.trim())languages.set(profile.name,profile.language.trim());
+    }
+    if(languages.size)input.push([...languages].sort(([a],[b])=>a.localeCompare(b)));
+    return readingHash(input);
+}
+
 async function loadReadingPlan(source,runtime,signal) {
     const {library,settings,cfg,getContext,secret,rememberPeople}=runtime;
-    const allParagraphs=runtime.paragraphs || await storyParagraphs(source,cfg);
+    const allParagraphs=runtime.paragraphs || await storyParagraphs(source,cfg,settings.profiles);
     const paragraphs=allParagraphs.filter(p=>!runtime.recorded?.has(p.anchor));
     if(!paragraphs.length)return [];
     const units=allParagraphs.flatMap(p=>p.units);
@@ -4183,6 +4295,7 @@ async function loadReadingPlan(source,runtime,signal) {
         await contextForFloor(ctx,source.floor,cfg,units,settings.profiles);
     const explicitBooks=new Set(cfg.books.split('\n').map(line=>line.trim().split('#')[1]).filter(Boolean));
     const result=[],missing=[],hits=[],cachedDossiers=[];
+    const languageProfiles=cfg.extractor==='off' ? [] : settings.profiles;
     function publish(p,rows){
         signal.throwIfAborted();
         result[p.anchor]=rows.map(row=>({...row,anchor:p.anchor}));
@@ -4191,14 +4304,19 @@ async function loadReadingPlan(source,runtime,signal) {
         const material=[p.name,p.text,p.previous].join(' ');
         p.people=candidates.filter(c=>[c.name,...(c.aliases||[])].some(n=>n && material.includes(n)));
         p.books=books.filter(b=>explicitBooks.has(b.name) || p.people.some(c=>b.name.includes(c.name)));
-        p.fingerprint=await readingHash([p.people,p.books]);
         const cached=records[index];
-        if(cached?.rows?.length && (offline || cached.fingerprint===p.fingerprint)){
+        const formerRows=cached?.rows || [];
+        if(formerRows.length && (offline || cached.fingerprint===await storyPlanFingerprint(p,formerRows,languageProfiles))){
             publish(p,cached.rows);
             hits.push(p);
             cachedDossiers.push(...withCharacterDossiers(result[p.anchor],p.people).filter(row=>row.dossier));
         }
-        else missing.push(p);
+        else {
+            const speakers=new Set(formerRows.map(row=>row.speaker).filter(Boolean));
+            p.planPeople=candidates.filter(person=>p.people.includes(person) ||
+                [person.name,...(person.aliases || [])].some(name=>speakers.has(name)));
+            missing.push(p);
+        }
     }
     if(cachedDossiers.length)rememberPeople(cachedDossiers);
     if(hits.length)await runtime.onBatch?.(hits,result);
@@ -4216,8 +4334,8 @@ async function loadReadingPlan(source,runtime,signal) {
             let rows;
             if(migrate)rows=old.plan;
             else {
-                const batchUnits=batch.flatMap(({p,units})=>units.map(u=>({...u,previous:p.previous,people:p.people.map(c=>c.name)})));
-                const people=[...new Set(batch.flatMap(({p})=>p.people))].map(({archive,...actor})=>actor);
+                const batchUnits=batch.flatMap(({p,units})=>units.map(u=>({...u,previous:p.previous,people:p.planPeople.map(c=>c.name)})));
+                const people=[...new Set(batch.flatMap(({p})=>p.planPeople))].map(({archive,...actor})=>actor);
                 rows=await extractPlan(batchUnits,people,[...new Set(batch.flatMap(({p})=>p.books))],{...cfg,storyBatch:true,requireAll:true},
                     (system,input)=>readingModel(cfg,secret,system,input,signal));
             }
@@ -4228,7 +4346,7 @@ async function loadReadingPlan(source,runtime,signal) {
                 if(!last){partial.set(p,saved);return;}
                 partial.delete(p);
                 if(!saved.length)throw new Error('正文提取缺少第 '+(p.anchor+1)+' 段。');
-                await library.saveRecord(p.key,{fingerprint:p.fingerprint,rows:saved});
+                await library.saveRecord(p.key,{fingerprint:await storyPlanFingerprint(p,saved,languageProfiles),rows:saved});
                 publish(p,saved);
             }));
             const finished=batch.filter(entry=>entry.last).map(entry=>entry.p);
@@ -4349,10 +4467,10 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     runtime={...runtime,library:audioLibrary,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
     if(archive)await library.pinStory(archive.key,signal);
     const archivedRows=archive && await library.readStoryArchive(archive.key,cfg.mode);
-    const [paragraphs,legacy]=await Promise.all([storyParagraphs(source,cfg),legacyStoryProgress(source,library)]);
+    const [paragraphs,legacy]=await Promise.all([storyParagraphs(source,cfg,runtime.settings.profiles),legacyStoryProgress(source,library)]);
     const former=legacy?.identity || source.legacyIdentity;
     if(former){
-        const old=await storyParagraphs({...source,identity:former},cfg);
+        const old=await storyParagraphs({...source,identity:former},cfg,runtime.settings.profiles);
         paragraphs.forEach((p,i)=>{p.legacy=old[i];});
     }
     signal.throwIfAborted();
@@ -5935,8 +6053,15 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         const added=[];
         const suggestions=[];
         let updated=false;
-        for(const {speaker,speakerId,aliasFor,voiceGuide,dossier} of rows){
+        for(const {name,speaker,speakerId,alias,aliasFor,aliasSpeakerId,voiceGuide,dossier} of rows){
             if(speakerPreset(speaker))continue;
+            const label=alias || name || speaker;
+            const target=aliasFor && findProfile(list,aliasFor);
+            if(target && (!aliasSpeakerId || !target.actorId || aliasSpeakerId===target.actorId) &&
+                !findProfile([...list,...added],label)){
+                suggestions.push({name:label,for:target.name});
+                if(label===speaker)continue;
+            }
             const gender=dossier?.gender;
             const existing=(speakerId && [...list,...added].find(p=>p.actorId===speakerId)) || findProfile([...list,...added],speaker);
             if(existing){
@@ -5960,9 +6085,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
                 }
                 continue;
             }
-            if(aliasFor && findProfile(list,aliasFor) && !findProfile(list,speaker)) {
-                suggestions.push({name:speaker,for:aliasFor});
-            } else if(speaker && !speaker.startsWith('UNKNOWN') && !findProfile([...list,...added],speaker))
+            if(speaker && !speaker.startsWith('UNKNOWN') && !findProfile([...list,...added],speaker))
                 added.push({name:speaker,...(speakerId && {actorId:speakerId}),...(dossier && {dossier}),...(gender && {gender,genderSource:'archive'}),scope:profileScope(getContext()),aliases:[],voice:'',bindings:{},instructions:voiceGuide?.dailyTone||'',...(voiceGuide && {voiceGuide})});
         }
         if(added.length || suggestions.length || updated){

@@ -117,8 +117,15 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         const added=[];
         const suggestions=[];
         let updated=false;
-        for(const {speaker,speakerId,aliasFor,voiceGuide,dossier} of rows){
+        for(const {name,speaker,speakerId,alias,aliasFor,aliasSpeakerId,voiceGuide,dossier} of rows){
             if(speakerPreset(speaker))continue;
+            const label=alias || name || speaker;
+            const target=aliasFor && findProfile(list,aliasFor);
+            if(target && (!aliasSpeakerId || !target.actorId || aliasSpeakerId===target.actorId) &&
+                !findProfile([...list,...added],label)){
+                suggestions.push({name:label,for:target.name});
+                if(label===speaker)continue;
+            }
             const gender=dossier?.gender;
             const existing=(speakerId && [...list,...added].find(p=>p.actorId===speakerId)) || findProfile([...list,...added],speaker);
             if(existing){
@@ -142,9 +149,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
                 }
                 continue;
             }
-            if(aliasFor && findProfile(list,aliasFor) && !findProfile(list,speaker)) {
-                suggestions.push({name:speaker,for:aliasFor});
-            } else if(speaker && !speaker.startsWith('UNKNOWN') && !findProfile([...list,...added],speaker))
+            if(speaker && !speaker.startsWith('UNKNOWN') && !findProfile([...list,...added],speaker))
                 added.push({name:speaker,...(speakerId && {actorId:speakerId}),...(dossier && {dossier}),...(gender && {gender,genderSource:'archive'}),scope:profileScope(getContext()),aliases:[],voice:'',bindings:{},instructions:voiceGuide?.dailyTone||'',...(voiceGuide && {voiceGuide})});
         }
         if(added.length || suggestions.length || updated){

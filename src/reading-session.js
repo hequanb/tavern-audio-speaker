@@ -313,6 +313,7 @@ async function contextForFloor(context, floor, cfg, units, profiles) {
             person.profile={...archive,...(person.gender && {gender:person.gender}),...(local?.personalityOverride && {personality:local.personalityOverride})};
         }
         if(local?.roleNotes)person.roleNotes=local.roleNotes;
+        if(local?.language?.trim())person.language=local.language.trim();
         if(local?.voiceGuide?.description)person.voiceGuide=local.voiceGuide.description;
         if(local?.instructions)person.voiceStyle=local.instructions.slice(0,240);
         if(cfg.engine==='fish' && roleFishTags(local).length)person.fishTags=roleFishTags(local);

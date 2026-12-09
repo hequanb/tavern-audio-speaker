@@ -16,6 +16,202 @@ test('SillyTavern can import the manifest entry and resolve each lifecycle hook'
     assert.equal(manifest.display_name,'Tavern Audio Speaker');
 });
 
+test('story extraction uses the model speaker, including explicit narration, and keeps omitted labels compatible',async()=>{
+    const units=[
+        {anchor:0,offset:0,text:'躺在门口，身上还盖着斗篷。',name:'哥布林尸体',dialogue:true,speakerId:'corpse'},
+        {anchor:1,offset:0,text:'快跟上。',name:'哥布林大哥',dialogue:true,speakerId:'old-name'},
+        {anchor:2,offset:0,text:'等一下。',name:'林舟',dialogue:true,speakerId:'lin'},
+        {anchor:3,offset:0,text:'是谁？',name:'哥布林小怪',dialogue:true}
+    ];
+    const actors=[{name:'哥布林',aliases:['大哥']}];
+    const answer=[
+        {id:0,speaker:'',summary:'他躺在门口。'},
+        {id:1,speaker:'大哥'},
+        {id:2,tts:{text:'待って。'}},
+        {id:3,speaker:'UNKNOWN|女声'}
+    ];
+    const run=async(system,input)=>{
+        assert.equal(JSON.parse(input).paragraphs[0].speaker,'哥布林尸体');
+        assert.equal(JSON.parse(input).paragraphs[0].quoted,true);
+        return JSON.stringify(answer);
+    };
+    const plan=await api.extractPlan(units,actors,[],{mode:'summary',storyBatch:true,voxPerformance:true},run);
+    assert.deepEqual(plan.map(row=>row.speaker),['','大哥','林舟','UNKNOWN|女声']);
+    assert.equal(plan[0].dialogue,false);
+    assert.equal(plan[0].speakerId,undefined);
+    assert.equal(plan[0].text,'他躺在门口。');
+    assert.equal(plan[1].speakerId,undefined);
+    assert.equal(plan[2].speakerId,'lin');
+    assert.equal(plan[2].tts.text,'待って。');
+    const off=await api.extractPlan(units,actors,[],{extractor:'off',storyBatch:true},()=>assert.fail('unexpected extraction'));
+    assert.equal(off[0].speaker,'哥布林尸体');
+    const meeting=await api.extractPlan(units,actors,[],{mode:'original',meeting:true},run);
+    assert.equal(meeting[0].speaker,'哥布林尸体');
+});
+
+test('story aliases are explicit, grounded in the source and tied to a known speaker',async()=>{
+    const names=['哥布林大哥','哥布林尸体','小怪','哥布林'];
+    const units=names.map((name,anchor)=>({anchor,offset:0,text:'快跟上。',name,dialogue:true}));
+    const actors=[{name:'哥布林',aliases:[]}];
+    const answer=[
+        {id:0,speaker:'哥布林',alias:'哥布林大哥'},
+        {id:1,speaker:'',alias:'哥布林尸体'},
+        {id:2,speaker:'哥布林',alias:'编造的称呼'},
+        {id:3,speaker:'哥布林',alias:'哥布林'}
+    ];
+    const run=async system=>{
+        assert.match(system,/"speaker":"哥布林","alias":"哥布林大哥"/u);
+        return JSON.stringify(answer);
+    };
+    const plan=await api.extractPlan(units,actors,[],{mode:'original',storyBatch:true,voxPerformance:true},run);
+    assert.deepEqual(plan.map(row=>[row.speaker,row.alias,row.aliasFor]),[
+        ['哥布林','哥布林大哥','哥布林'],
+        ['',undefined,''],
+        ['哥布林',undefined,''],
+        ['哥布林',undefined,'']
+    ]);
+});
+
+test('story extraction sends saved character languages and refreshes only their audio, preserving custom prompts',async t=>{
+    const originalPrompt='保留 Gemini 调好的全部规则。\n3. language 填原文语言。\n4. 语气遵循原来的要求。';
+    const cfg={...api.readerDefaults,engine:'vox',voxPerformance:true,llmUrl:'https://llm.example.test/v1',llmModel:'fixture',
+        promptPreset:{systems:{original:originalPrompt}}};
+    const settings={transport:'speech',endpoint:'https://speech.example.test/v1/audio/speech',model:'VoxCPM2',voice:'fixture',
+        profiles:[{name:'林舟',aliases:['小舟'],voice:'actor'}]};
+    const source={floor:0,identity:['role-language',0],pieces:[
+        {name:'',text:'风忽然停了。'},
+        {name:'小舟',text:'等等，我也去。'},
+        {name:'队长',text:'走吧。'}
+    ]};
+    const clips=new Map(),records=new Map(),requests=[],spoken=[];
+    const library={clip:key=>clips.get(key),record:key=>records.get(key),
+        saveClip:(key,blob)=>clips.set(key,blob),saveRecord:(key,value)=>records.set(key,structuredClone(value))};
+    t.mock.method(globalThis,'fetch',async(url,request)=>{
+        const body=JSON.parse(request.body);
+        if(new URL(url).hostname==='llm.example.test'){
+            const [system,input]=body.messages;
+            const data=JSON.parse(input.content);
+            const language=data.candidates.find(person=>person.name==='林舟')?.language;
+            requests.push({system:system.content,language,paragraphs:data.paragraphs});
+            const rows=data.paragraphs.map(({id,speaker})=>speaker==='小舟' && language
+                ? {id,speaker:'林舟',language,tts:{text:'待って、私も行く。'}} : {id});
+            return Response.json({choices:[{message:{content:JSON.stringify(rows)}}]});
+        }
+        spoken.push(body.input);
+        return new Response('RIFF....WAVE'+body.input,{headers:{'content-type':'audio/wav'}});
+    });
+    async function read(current){
+        const pipeline=await api.openStoryPipeline(source,{settings:current,cfg,library,getContext:()=>({}),
+            rememberPeople(){},signal:new AbortController().signal});
+        for(let i=0;i<source.pieces.length;i++){
+            const group=await pipeline.group(i);
+            await group.get(0);
+        }
+    }
+    await read(settings);
+    assert.equal(requests[0].system,originalPrompt);
+    assert.equal(requests[0].paragraphs.length,3);
+    const japanese={...settings,profiles:[{...settings.profiles[0],language:'ja'}]};
+    const speechCount=spoken.length;
+    await read(japanese);
+    assert.equal(requests.length,2);
+    assert.match(requests[1].system,/language 填原文语言。\n【角色默认语言】[\s\S]*"text":"ちょっと待ってください。"[\s\S]*\n4\. 语气遵循原来的要求。/u);
+    assert.match(requests[1].system,/tts\.text 使用该角色的 language/u);
+    assert.equal(requests[1].system.replace(/【角色默认语言】[\s\S]*?(?=4\. 语气遵循原来的要求。)/u,''),originalPrompt);
+    assert.equal(requests[1].language,'ja');
+    assert.deepEqual(requests[1].paragraphs.map(p=>p.speaker),['小舟']);
+    assert.deepEqual(spoken.slice(speechCount),['待って、私も行く。']);
+    assert.equal(cfg.promptPreset.systems.original,originalPrompt);
+    assert.equal(source.pieces[1].text,'等等，我也去。');
+    await read(japanese);
+    assert.equal(requests.length,2);
+});
+
+test('an inferred speaker without a nearby name follows a changed preferred language',async t=>{
+    const dialogue='“我们走吧。”';
+    const japanese='行きましょう。',english="Let's go.";
+    const source={floor:0,identity:['inferred-language',0],pieces:[
+        {name:'葵',text:'我想再等一会。'},{name:'',text:'她望着门外。'},{name:'',text:dialogue}
+    ]};
+    const cfg={...api.readerDefaults,engine:'vox',voxPerformance:true,llmUrl:'https://llm.example.test/v1',llmModel:'fixture'};
+    const clips=new Map(),records=new Map(),requests=[],spoken=[];
+    const library={clip:k=>clips.get(k),record:k=>records.get(k),saveClip:(k,v)=>clips.set(k,v),
+        saveRecord:(k,v)=>records.set(k,structuredClone(v))};
+    t.mock.method(globalThis,'fetch',async(url,request)=>{
+        const body=JSON.parse(request.body);
+        if(new URL(url).hostname==='llm.example.test'){
+            const {candidates,paragraphs}=JSON.parse(body.messages[1].content);
+            const language=candidates.find(person=>person.name==='葵')?.language;
+            requests.push({language,texts:paragraphs.map(p=>p.text)});
+            const rows=paragraphs.map(({id,text})=>text===dialogue ?
+                {id,speaker:'葵',language,tts:{text:language==='ja'?japanese:english}} : {id});
+            return Response.json({choices:[{message:{content:JSON.stringify(rows)}}]});
+        }
+        spoken.push(body.input);
+        return new Response('RIFF....WAVE'+body.input,{headers:{'content-type':'audio/wav'}});
+    });
+    async function read(language){
+        const settings={transport:'speech',endpoint:'https://speech.example.test/v1/audio/speech',model:'VoxCPM2',
+            voice:'default',profiles:[{name:'葵',language,aliases:[],voice:'aoi'}]};
+        const pipeline=await api.openStoryPipeline(source,{settings,cfg,library,getContext:()=>({}),
+            rememberPeople(){},signal:new AbortController().signal});
+        for(let i=0;i<source.pieces.length;i++)await (await pipeline.group(i)).get(0);
+    }
+    await read('ja');
+    assert.ok(spoken.includes(japanese));
+    const firstSpeechCount=spoken.length;
+    await read('en');
+    assert.ok(requests.some(req=>req.language==='en' && req.texts.includes(dialogue)));
+    assert.ok(spoken.slice(firstSpeechCount).includes(english));
+    assert.ok(!spoken.slice(firstSpeechCount).includes(japanese));
+    const requestCount=requests.length;
+    await read('en');
+    assert.equal(requests.length,requestCount);
+});
+
+test('localized character names can use the configured language candidate reference',async()=>{
+    const units=['早安。','闭眼倒在门口。','快走。','可以。','请进。','跟我走。'].map((text,anchor)=>({
+        anchor,offset:0,text,name:'柜台小姐',dialogue:true
+    }));
+    const candidates=[{name:'何',aliases:[]},{name:'柜台小姐',language:'ja',aliases:[]}];
+    const plan=await api.extractPlan(units,candidates,[],{mode:'original',storyBatch:true,voxPerformance:true},async(system,input)=>{
+        assert.deepEqual(JSON.parse(input).candidates,candidates.map((actor,i)=>i===1?{...actor,speakerRef:1}:actor));
+        assert.match(system,/保留原字形和简繁.*speakerRef/u);
+        return JSON.stringify([
+            {id:0,speaker:'櫃檯小姐',speakerRef:1,language:'ja',tts:{text:'おはようございます。'}},
+            {id:1,speaker:'',speakerRef:1},
+            {id:2,speaker:'何',speakerRef:1},
+            {id:3,speaker:'UNKNOWN|女声',speakerRef:1},
+            {id:4,speaker:'櫃檯小姐',language:'ja-JP',tts:{text:'お入りください。'}},
+            {id:5,speaker:'他の人',language:'en',tts:{text:'Follow me.'}}
+        ]);
+    });
+    assert.deepEqual(plan.map(row=>row.speaker),['柜台小姐','','何','UNKNOWN|女声','柜台小姐','UNKNOWN']);
+    assert.equal(plan[0].tts.text,'おはようございます。');
+});
+
+test('multiple complete extraction arrays are combined by id without changing strings',async()=>{
+    const units=[{text:'甲',name:'',anchor:0,offset:0},{text:'乙',name:'',anchor:1,offset:0}];
+    const cfg={mode:'original',storyBatch:true,requireAll:true,voxPerformance:true};
+    const output='[{id:0,"speaker":"","tts":{"text":"甲][乙"}}]\n\n[{"id":1,"speaker":"","tts":{"text":"竹"}}]';
+    const rows=await api.extractPlan(units,[],[],cfg,async()=>output);
+    assert.deepEqual(rows.map(row=>row.tts.text),['甲][乙','竹']);
+    await assert.rejects(api.extractPlan(units,[],[],cfg,async()=> '[{"id":0}][{"id":0}]'),/段号有误/u);
+    await assert.rejects(api.extractPlan(units,[],[],cfg,async()=> '[{"id":0}] prose [{"id":1}]'),SyntaxError);
+});
+
+test('the extraction parser accepts an escaped array without discarding dialogue quotes or slashes',async()=>{
+    const units=[{text:'早安。',name:'柜台小姐',anchor:0,offset:0,dialogue:true}];
+    const people=[{name:'柜台小姐',language:'ja'}];
+    const cfg={mode:'original',storyBatch:true,requireAll:true,voxPerformance:true};
+    const dialogue='「おはよう」 "counter\\hall"';
+    const row={id:0,speaker:'柜台小姐',language:'ja',tts:{text:dialogue}};
+    const escaped=output=>JSON.stringify(JSON.stringify(output)).slice(1,-1);
+    const plan=await api.extractPlan(units,people,[],cfg,async()=>escaped([row]));
+    assert.equal(plan[0].tts.text,dialogue);
+    await assert.rejects(api.extractPlan(units,people,[],cfg,async()=>escaped([{...row,id:1}])),/段号有误/u);
+});
+
 test('ordinary chat text keeps narration and explicit speaker labels',()=>{
     const pieces=api.publishedStory('**雨停了。**\n[队长|跟我来。]\n<thinking>这段不朗读。</thinking>');
     assert.deepEqual(pieces,[{name:'',text:'雨停了。'},{name:'队长',text:'跟我来。'}]);
