@@ -1,4 +1,5 @@
 import { meetingProfiles } from './meeting-profiles.js';
+import { speechTts } from './reading-plan.js';
 // A host may deliver the same event using SillyTavern's public eventSource or
 // postMessage to its own tavern frame. Neither path uses the main chat.
 const liveMeetingEvent = 'aistudio-tts:live-meeting:v1';
@@ -14,11 +15,11 @@ export function meetingSpeechRow(row, processing = 'provided') {
     const field = (value, fallback, limit) =>
         ((typeof value === 'string' && value.trim()) || fallback || '').trim().slice(0, limit);
     const transientSpeaker = {'路人男声':'UNKNOWN|男声','路人女声':'UNKNOWN|女声','路人':'UNKNOWN'}[tag?.[3]];
+    const tts=speechTts(row.tts);
     return {name, text,...(transientSpeaker && {transientSpeaker}),
         ...(typeof row.speakerId==='string' && row.speakerId.trim() && {speakerId:row.speakerId.trim().slice(0,128)}),
         language:field(row.language, tag?.[1], 32), tone:field(row.tone, tag?.[2], 100),
-        ...(row.tts && {tts:{...(typeof row.tts.text==='string' && {text:row.tts.text}),
-            ...(typeof row.tts.instructions==='string' && {instructions:row.tts.instructions})}})};
+        ...(tts && {tts})};
 }
 
 export function liveMeetingPlayer({currentChat, prepare, prefetch, speak, restore, onOpen, onError, onStatus, modes = () => ['provided','extract']}) {

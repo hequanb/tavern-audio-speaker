@@ -1641,9 +1641,25 @@ const voxInlineTags = [
 ];
 
 function speechTts(input) {
-    const text=typeof input?.text==='string' ? input.text.trim() : '';
-    const instructions=typeof input?.instructions==='string' ? input.instructions.trim() : '';
-    if(text || instructions)return {...(text && {text}),...(instructions && {instructions})};
+    function fields(value){
+        const text=typeof value?.text==='string' ? value.text.trim() : '';
+        const instructions=typeof value?.instructions==='string' ? value.instructions.trim() : '';
+        return {...(text && {text}),...(instructions && {instructions})};
+    }
+    const tts=fields(input);
+    if(Array.isArray(input?.segments) && input.segments.length){
+        const segments=Array.from(input.segments,fields);
+        if(segments.every(segment=>segment.text))tts.segments=segments;
+    }
+    if(tts.text || tts.instructions || tts.segments)return tts;
+}
+
+function speechSynthesisRows(row){
+    const tts=row.tts;
+    if(!tts?.segments?.length)return [row];
+    return tts.segments.map(segment=>({...row,tts:{
+        ...(tts.instructions && {instructions:tts.instructions}),...segment
+    }}));
 }
 
 function splitPreparedSpeech(text,limit) {
@@ -1674,6 +1690,10 @@ function splitPreparedSpeech(text,limit) {
 }
 
 function splitSpeechSegments(row,limit) {
+    return speechSynthesisRows(row).flatMap(part=>splitSpeechRow(part,limit));
+}
+
+function splitSpeechRow(row,limit) {
     if(row.tts?.text)return splitPreparedSpeech(row.tts.text,limit).map(text=>
         text===row.tts.text ? row : {...row,tts:{...row.tts,text}});
     let end=0;
@@ -1787,6 +1807,7 @@ function voxStoryExtractionPreset(mode) {
         '3. 参考音频负责提供音色。指令只写可听见的演法，如语速、停顿、音量、重音、呼吸、发声动作。省略性别、年龄感、音区、嗓音质感、无声动作、人物背景和台词正文。',
         '4. 使用一行连贯的中文短语，可用逗号分隔，长度目标约为 12 到 35 个汉字。演绎指令放在合法的 JSON 字符串中，字符串内容不加圆括号、重复引号、字段标题或换行。节点会负责加外层圆括号，参考音频和台词由插件另传。',
         '5. tts.text 返回完整的待朗读文字。采用旁白摘要时用 summary 作为底稿，其他情况用原文。需要叹气、笑声等副语言表现时，用 [sigh]、[laughing] 这类方括号标签，放在实际发生的位置。同一段可以放多个标签（这两个只是示例，不限固定名单）。行内 () 目前仅用于显式实验，不要把它当成已经验证的逐句语气控制指令。除插入标签和把原有半角方括号转为全角外，完整保留待朗读文字、标点和空白。',
+        '6. 同一个朗读项需要分次合成时，可以给出 tts.segments，按朗读顺序列出每次合成的 text 和可选的 instructions。示例 {"tts":{"segments":[{"text":"我还以为你不来了……","instructions":"低声说，有些失落"},{"text":"太好了！","instructions":"语气转为轻快"}]}}。各段使用同一角色和参考录音，连起来覆盖实际要读的全文。分段用的文字也可以在相应位置加演绎标记。用 tts.segments 时，无须再返回完整 tts.text；某段未写 instructions 时可沿用顶层 tts.instructions。',
         '',
         '### 三、输出示例',
         '只参考结构和粒度，按实际输入生成。只输出 JSON 数组。',
@@ -1855,6 +1876,87 @@ async function extractPlan(sourceUnits, candidates, books, settings, runModel) {
     return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null);
 }
 
+function emptyStoryArchive(){
+    return {sequence:0,floors:{}};
+}
+
+function storyArchiveEntries(archive){
+    return Object.values(archive.floors).flatMap(floor=>Object.values(floor.replies).flatMap(Object.values));
+}
+
+function storyClipHashes(floors){
+    const hashes=new Set();
+    for(const floor of floors)for(const modes of Object.values(floor.replies))
+        for(const entry of Object.values(modes))for(const hash of entry.hashes)hashes.add(hash);
+    return hashes;
+}
+
+function planStoryArchive(archive,clips,change,options,pinned,legacyHashes){
+    const next=structuredClone(archive);
+    const {key,chat,floorId}=change.floor;
+    const existing=next.floors[key];
+    const floor=existing || {chat,floorId,order:0,replies:{}};
+    const deletedReplies=[];
+    if(change.liveReplies){
+        for(const reply of Object.keys(floor.replies))if(!change.liveReplies.has(reply)){
+            deletedReplies.push(...Object.values(floor.replies[reply]));
+            delete floor.replies[reply];
+        }
+    }
+    const limit=options.maxMiB ? options.maxMiB*1048576 : Infinity;
+    if(change.entry){
+        if(change.entry.hashes.some(hash=>!clips.has(hash)))return {status:'missing'};
+        const modes=floor.replies[change.reply] || {};
+        modes[change.mode]=change.entry;
+        floor.replies[change.reply]=modes;
+        floor.order=++next.sequence;
+        next.floors[key]=floor;
+    }else if(existing && !Object.keys(floor.replies).length)delete next.floors[key];
+    else if(!existing || Object.keys(floor.replies).length===Object.keys(archive.floors[key].replies).length)
+        return {status:'unchanged'};
+
+    const bytes=hashes=>[...hashes].reduce((sum,hash)=>sum+(clips.get(hash)?.size || 0),0);
+    if(change.entry && bytes(storyClipHashes([floor]))>limit)return {status:'oversize'};
+    const oldest=Object.entries(next.floors).sort((a,b)=>a[1].order-b[1].order);
+    const counts=new Map();
+    for(const [,item] of oldest)for(const hash of storyClipHashes([item]))counts.set(hash,(counts.get(hash)||0)+1);
+    let used=bytes(counts.keys()), count=oldest.length;
+    if(change.entry)for(const [id,item] of oldest){
+        if((!options.maxFloors || count<=options.maxFloors) && used<=limit)break;
+        if(id===key || pinned.has(id))continue;
+        for(const hash of storyClipHashes([item])){
+            const refs=counts.get(hash)-1;
+            if(refs)counts.set(hash,refs);
+            else {counts.delete(hash);used-=clips.get(hash)?.size || 0;}
+        }
+        delete next.floors[id];
+        count--;
+    }
+    if(change.entry && ((options.maxFloors && count>options.maxFloors) || used>limit))return {status:'busy'};
+
+    const removedClips=new Set([...storyClipHashes(Object.values(archive.floors))]
+        .filter(hash=>!counts.has(hash) && !legacyHashes.has(hash)));
+    // Older recordings and external dialogue retain their clip cache until space is needed.
+    if(change.entry){
+        const loose=[...clips].filter(([hash])=>!counts.has(hash) && !removedClips.has(hash))
+            .sort((a,b)=>a[1].created-b[1].created || a[0].localeCompare(b[0]));
+        let total=used+loose.reduce((sum,[,clip])=>sum+clip.size,0);
+        for(const [hash,clip] of loose){
+            if(total<=limit)break;
+            removedClips.add(hash);
+            total-=clip.size;
+        }
+    }
+    const kept=storyArchiveEntries(next);
+    const snapshots=new Set(kept.map(entry=>entry.snapshot));
+    const progress=new Set(kept.map(entry=>entry.progressKey));
+    const removed=storyArchiveEntries(archive).filter(entry=>!snapshots.has(entry.snapshot));
+    return {status:'saved',archive:next,removedClips,
+        removedSnapshots:removed.map(entry=>entry.snapshot),
+        removedProgress:[...new Set(deletedReplies.map(entry=>entry.progressKey).filter(key=>key && !progress.has(key)))]};
+}
+
+
 async function readingHash(value) {
     const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value)));
     return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -1884,6 +1986,7 @@ function openReadingLibrary(view, onDirectoryBlocked = () => {}, onStorageError 
         });
     }
     const remember = (key, value) => transaction('records','readwrite',s => s.put(value,key));
+    const legacyRange=()=> (view.IDBKeyRange || globalThis.IDBKeyRange)?.bound('recording-','recording-\uffff') || null;
     function accessDenied(error) {
         return error?.name === 'NotAllowedError' || error?.name === 'SecurityError';
     }
@@ -1946,8 +2049,189 @@ function openReadingLibrary(view, onDirectoryBlocked = () => {}, onStorageError 
             if (file) return file;
         }
     }
+    const archiveKey='story-archive-v1';
+    const pinPrefix='tavern-tts-floor:';
+    const locks=view.navigator?.locks;
+    const localPins=new Map();
+    const deferredStories=new Map();
+    let drainingStories=false;
+    let storageTail=Promise.resolve();
     function withDiskLock(action) {
-        return view.navigator?.locks ? view.navigator.locks.request('tavern-tts-disk',action) : action();
+        if(locks)return locks.request('tavern-tts-disk',action);
+        const result=storageTail.then(action);
+        storageTail=result.catch(()=>{});
+        return result;
+    }
+    function pinStory(key,signal) {
+        return withDiskLock(async()=>{
+            signal.throwIfAborted();
+            if(locks?.query){
+                const entered=Promise.withResolvers(), released=Promise.withResolvers();
+                const release=()=>released.resolve();
+                locks.request(pinPrefix+key,{mode:'shared'},()=>{
+                    entered.resolve();
+                    return released.promise;
+                }).then(drainStories,entered.reject);
+                await entered.promise;
+                if(signal.aborted)release();
+                else signal.addEventListener('abort',release,{once:true});
+                return;
+            }
+            localPins.set(key,(localPins.get(key)||0)+1);
+            signal.addEventListener('abort',()=>{
+                const count=localPins.get(key)-1;
+                if(count)localPins.set(key,count);
+                else localPins.delete(key);
+                void drainStories();
+            },{once:true});
+        });
+    }
+    async function pinnedStories(){
+        if(!locks?.query)return new Set(localPins.keys());
+        const {held}=await locks.query();
+        return new Set(held.filter(lock=>lock.name.startsWith(pinPrefix)).map(lock=>lock.name.slice(pinPrefix.length)));
+    }
+    async function diskArchive(folder){
+        const file=await diskRead(archiveKey+'.json',folder);
+        return file?.size ? JSON.parse(await file.text()) : emptyStoryArchive();
+    }
+    const archiveHashes=archive=>new Set(storyArchiveEntries(archive).flatMap(entry=>entry.hashes));
+    function archivePlan(archive,clips,change,options,pinned,legacyHashes){
+        const writes=new Map();
+        const needed=new Set(change.entry?.hashes);
+        for(const [hash,blob] of change.staged || []){
+            if(!needed.has(hash) || clips.has(hash))continue;
+            clips.set(hash,{size:blob.size,created:Date.now(),names:[]});
+            writes.set(hash,blob);
+        }
+        return {...planStoryArchive(archive,clips,change,options,pinned,legacyHashes),writes};
+    }
+    async function writeDiskClip(key,blob,folder){
+        const suffix=audioTypes[blob.type.split(';')[0]] || 'audio';
+        const name='clip-'+key+'.'+suffix;
+        await diskWrite(name,blob,folder);
+        return name;
+    }
+    async function diskArchiveChange(folder,change,options,pinned){
+        const archive=await diskArchive(folder);
+        const clips=new Map(),legacyHashes=new Set(),snapshots=[];
+        const consumed=new Set([...(archive.consumed || []),...(change.legacyRecordings || [])]);
+        const legacyFiles=[];
+        for await(const [name,handle] of folder.entries()){
+            const match=/^clip-([a-f0-9]{64})\.(?:wav|mp3|ogg|flac|m4a|webm|aac|audio)$/u.exec(name);
+            if(match){
+                const file=await handle.getFile();
+                const row=clips.get(match[1]) || {size:0,created:file.lastModified,names:[]};
+                row.size+=file.size;
+                row.names.push(name);
+                clips.set(match[1],row);
+            }else if(/^recording-[a-f0-9]{64}\.json$/u.test(name)){
+                if(consumed.has(name.slice(0,-5))){legacyFiles.push(name);continue;}
+                const data=JSON.parse(await (await handle.getFile()).text());
+                for(const hash of Object.values(data.hashes || {}))legacyHashes.add(hash);
+            }else if(/^story-snapshot-[\da-f-]+\.json$/u.test(name))snapshots.push(name);
+        }
+        const plan=archivePlan(archive,clips,change,options,pinned,legacyHashes);
+        if(plan.status!=='saved')return plan.status;
+        plan.archive.consumed=legacyFiles.map(name=>name.slice(0,-5));
+        if(change.valid && !change.valid())return 'stale';
+        const written=[];
+        let committed=false;
+        try{
+            for(const [hash,blob] of plan.writes)written.push(await writeDiskClip(hash,blob,folder));
+            if(change.entry){
+                const name=change.entry.snapshot+'.json';
+                written.push(name);
+                await diskWrite(name,JSON.stringify(change.records),folder);
+            }
+            if(change.valid && !change.valid())return 'stale';
+            await diskWrite(archiveKey+'.json',JSON.stringify(plan.archive),folder);
+            committed=true;
+        }finally{
+            if(!committed)for(const name of written)await folder.removeEntry(name).catch(onStorageError);
+        }
+        const visible=new Set(storyArchiveEntries(plan.archive).map(entry=>entry.snapshot+'.json'));
+        // A crash before the index switch leaves files unreachable. Remove them after the next successful switch.
+        for(const name of snapshots)if(!visible.has(name))await folder.removeEntry(name).catch(onStorageError);
+        for(const name of legacyFiles)await folder.removeEntry(name).catch(onStorageError);
+        for(const hash of plan.removedClips)
+            for(const name of clips.get(hash)?.names || [])await folder.removeEntry(name).catch(onStorageError);
+        for(const key of plan.removedProgress)await folder.removeEntry(key+'.json').catch(()=>{});
+        return 'saved';
+    }
+    function browserArchiveChange(change,options,pinned){
+        return transaction(['records','clips'],'readwrite',records=>{
+            const clips=records.transaction.objectStore('clips');
+            const sizes=new Map(),legacyHashes=new Set();
+            let archive=emptyStoryArchive(), remaining=3, status;
+            function plan(){
+                if(--remaining)return;
+                const result=archivePlan(archive,sizes,change,options,pinned,legacyHashes);
+                status=result.status;
+                if(status!=='saved')return;
+                if(change.valid && !change.valid()){status='stale';return;}
+                for(const [key,blob] of result.writes)clips.put({key,blob,size:blob.size,created:Date.now()});
+                if(change.entry)records.put(change.records,change.entry.snapshot);
+                records.put(result.archive,archiveKey);
+                for(const key of change.legacyRecordings || [])records.delete(key);
+                for(const key of result.removedSnapshots)records.delete(key);
+                for(const key of result.removedProgress)records.delete(key);
+                for(const hash of result.removedClips)clips.delete(hash);
+            }
+            const scan=clips.openCursor();
+            scan.onsuccess=()=>{
+                const row=scan.result;
+                if(!row)return plan();
+                sizes.set(row.key,{size:row.value.size,created:row.value.created});
+                row.continue();
+            };
+            const stored=records.get(archiveKey);
+            stored.onsuccess=()=>{archive=stored.result || emptyStoryArchive();plan();};
+            const indices=records.openCursor(legacyRange());
+            indices.onsuccess=()=>{
+                const row=indices.result;
+                if(!row)return plan();
+                if(String(row.key).startsWith('recording-') && !change.legacyRecordings?.has(row.key))
+                    for(const hash of Object.values(row.value.hashes || {}))legacyHashes.add(hash);
+                row.continue();
+            };
+            return {get result(){return status;}};
+        });
+    }
+    async function changeStoryArchive(change,options={}){
+        return withDiskLock(async()=>{
+            if(change.valid && !change.valid())return 'stale';
+            const pinned=await pinnedStories();
+            const key=change.entry && JSON.stringify([change.floor.key,change.reply,change.mode]);
+            const result=await withStorage(async folder=>{
+                if(!change.entry && !hasDeletedReplies(await diskArchive(folder),change))return 'unchanged';
+                return diskArchiveChange(folder,change,options,pinned);
+            },async()=>{
+                if(!change.entry && !hasDeletedReplies(await transaction('records','readonly',s=>s.get(archiveKey)),change))
+                    return 'unchanged';
+                return browserArchiveChange(change,options,pinned);
+            });
+            if(key){
+                if(result==='busy')deferredStories.set(key,{change,options});
+                else deferredStories.delete(key);
+            }
+            return result;
+        });
+    }
+    function hasDeletedReplies(archive,change){
+        const floor=archive?.floors[change.floor.key];
+        return floor && Object.keys(floor.replies).some(reply=>!change.liveReplies.has(reply));
+    }
+    async function drainStories(){
+        if(drainingStories || !deferredStories.size)return;
+        drainingStories=true;
+        try{
+            for(const [key,{change,options}] of [...deferredStories]){
+                if(change.valid && !change.valid()){deferredStories.delete(key);continue;}
+                const result=await changeStoryArchive(change,options).catch(()=>{deferredStories.delete(key);return 'failed';});
+                if(result && result!=='busy')change.staged?.clear();
+            }
+        }finally{drainingStories=false;}
     }
     async function checkedDiskRecording(value,folder) {
         const recording={...value,hashes:{...value.hashes}};
@@ -1985,7 +2269,8 @@ function openReadingLibrary(view, onDirectoryBlocked = () => {}, onStorageError 
         });
     }
     async function diskPrune(options, folder) {
-        if (!options.maxFiles && !options.maxMiB) return;
+        if (!options.maxMiB) return;
+        const protectedClips=archiveHashes(await diskArchive(folder));
         const clips = [];
         let bytes = 0;
         for await (const [name,handle] of folder.entries()) {
@@ -1995,13 +2280,12 @@ function openReadingLibrary(view, onDirectoryBlocked = () => {}, onStorageError 
             bytes += file.size;
         }
         clips.sort((a,b) => a.created-b.created);
-        let count = clips.length;
         const removed=new Set();
         for (const clip of clips) {
-            if ((!options.maxFiles || count <= options.maxFiles) && (!options.maxMiB || bytes <= options.maxMiB*1048576)) break;
+            if (bytes <= options.maxMiB*1048576) break;
+            if(protectedClips.has(clip.name.slice(5,69)))continue;
             await folder.removeEntry(clip.name);
             removed.add(clip.name.slice(5,69));
-            count--;
             bytes -= clip.size;
         }
         if (removed.size) for await (const [name,handle] of folder.entries()) {
@@ -2012,39 +2296,74 @@ function openReadingLibrary(view, onDirectoryBlocked = () => {}, onStorageError 
     }
     function saveBrowserClip(key, blob, options) {
         return transaction(['clips','records'],'readwrite',store => {
+            const records=store.transaction.objectStore('records');
             store.put({ key, blob, size:blob.size, created:Date.now() });
-            if (!options.maxFiles && !options.maxMiB) return;
-            // Traverse newest first; retained bytes and file count never exceed either limit.
-            let bytes = 0, count = 0, full = false;
+            if (!options.maxMiB) return;
+            const all=[];
+            let bytes=0, protectedClips, scanned=false;
             const removed=new Set();
-            const req = store.index('created').openCursor(null,'prev');
+            const archive=records.get(archiveKey);
+            archive.onsuccess=()=>{protectedClips=archiveHashes(archive.result || emptyStoryArchive());prune();};
+            const req = store.index('created').openCursor();
             req.onsuccess = () => {
                 const cursor = req.result;
-                if (!cursor) {
-                    if (removed.size) {
-                        const scan=store.transaction.objectStore('records').openCursor();
-                        scan.onsuccess=()=>{
-                            const entry=scan.result;
-                            if (!entry) return;
-                            if (String(entry.key).startsWith('recording-')) {
-                                const record=entry.value;
-                                if (removeHashes(record,removed)) entry.update(record);
-                            }
-                            entry.continue();
-                        };
-                    }
-                    return;
-                }
-                count++;
+                if(!cursor){scanned=true;prune();return;}
                 bytes += cursor.value.size;
-                full ||= Boolean((options.maxFiles && count > options.maxFiles) || (options.maxMiB && bytes > options.maxMiB*1048576));
-                if (full) {removed.add(cursor.primaryKey);cursor.delete();}
+                all.push({key:cursor.primaryKey,size:cursor.value.size});
                 cursor.continue();
             };
+            function prune(){
+                if(!scanned || !protectedClips)return;
+                for(const clip of all){
+                    if(bytes<=options.maxMiB*1048576)break;
+                    if(protectedClips.has(clip.key))continue;
+                    store.delete(clip.key);removed.add(clip.key);bytes-=clip.size;
+                }
+                if(!removed.size)return;
+                const scan=records.openCursor(legacyRange());
+                scan.onsuccess=()=>{
+                    const entry=scan.result;
+                    if(!entry)return;
+                    if(String(entry.key).startsWith('recording-')){
+                        const record=entry.value;
+                        if(removeHashes(record,removed))entry.update(record);
+                    }
+                    entry.continue();
+                };
+            }
         });
     }
     return {
         ready,
+        pinStory,
+        async readStoryArchive(floor,reply,mode){
+            return withStorage(async folder=>{
+                const entry=(await diskArchive(folder)).floors[floor.key]?.replies[reply]?.[mode];
+                const file=entry && await diskRead(entry.snapshot+'.json',folder);
+                return file ? JSON.parse(await file.text()) : undefined;
+            },async()=>{
+                const database=await db();
+                return new Promise((resolve,reject)=>{
+                    const tx=database.transaction('records','readonly'), store=tx.objectStore('records');
+                    const read=store.get(archiveKey);
+                    let data;
+                    read.onsuccess=()=>{
+                        const entry=read.result?.floors[floor.key]?.replies[reply]?.[mode];
+                        if(entry){const record=store.get(entry.snapshot);record.onsuccess=()=>{data=record.result;};}
+                    };
+                    tx.oncomplete=()=>resolve(data);
+                    tx.onabort=tx.onerror=()=>reject(tx.error);
+                });
+            });
+        },
+        saveStoryArchive(change,options){
+            const hashes=[...new Set(Object.values(change.records).flatMap(row=>Object.values(row.hashes)))];
+            return changeStoryArchive({...change,entry:{snapshot:'story-snapshot-'+crypto.randomUUID(),hashes,
+                progressKey:change.progressKey}},options);
+        },
+        reconcileStoryArchive(floor,liveReplies,valid){
+            return changeStoryArchive({floor,liveReplies,valid});
+        },
         storageKind:()=>directory?'directory':blockedDirectory?'site-fallback':'site',
         location() {
             if (directory) return '本地目录 · '+directory.name;
@@ -2075,6 +2394,7 @@ function openReadingLibrary(view, onDirectoryBlocked = () => {}, onStorageError 
             return withStorage(async folder => {
                 const file = await diskRead(key+'.json',folder);
                 if (!file) return;
+                if(recording && (await diskArchive(folder)).consumed?.includes(key))return;
                 const data=JSON.parse(await file.text());
                 return recording ? checkedDiskRecording(data,folder) : data;
             }, () => recording ? browserRecording(key) : transaction('records','readonly',s => s.get(key)));
@@ -2093,8 +2413,7 @@ function openReadingLibrary(view, onDirectoryBlocked = () => {}, onStorageError 
         async saveClip(key,blob,options) {
             if (options.maxMiB && blob.size > options.maxMiB*1048576) throw new Error('单段音频超过保存容量上限，请缩短分段或提高上限。');
             return withStorage(folder => withDiskLock(async () => {
-                const suffix=audioTypes[blob.type.split(';')[0]] || 'audio';
-                await diskWrite('clip-'+key+'.'+suffix,blob,folder);
+                await writeDiskClip(key,blob,folder);
                 await diskPrune(options,folder);
             }), () => saveBrowserClip(key,blob,options));
         }
@@ -2460,8 +2779,7 @@ function openMeetingTTS(host, {onStatus=()=>{},readProfiles}={}) {
                 ...(typeof speakerId==='string' && {speakerId}),
                 ...(typeof language==='string' && {language}),
                 ...(typeof tone==='string' && {tone}),
-                ...(tts && {tts:{...(typeof tts.text==='string' && {text:tts.text}),
-                    ...(typeof tts.instructions==='string' && {instructions:tts.instructions})}})
+                ...(tts && {tts:speechTts(tts)})
             }));
             if(archiveId!==undefined && (typeof archiveId!=='string' || !archiveId || archiveId.length>200))throw new TypeError('存档轮次编号无效。');
             if(resume)resumes.set(roundId,{length:speech.length,autoplay,wholeRound});
@@ -2536,7 +2854,7 @@ function meetingGuides(parent,rule,licenseComment='') {
     client.textContent='下载调用文件 meeting-client.js';
     client.download='meeting-client.js';
     const moduleSource=licenseComment+'\nconst dossierLabels='+JSON.stringify(dossierLabels)+';\n'+
-        speakerDossier.toString()+'\n'+meetingProfiles.toString()+'\n'+sameOriginTavernEvents.toString()+'\nexport '+openMeetingTTS.toString()+'\nexport const meetingSystemPrompt = ('+
+        speakerDossier.toString()+'\n'+meetingProfiles.toString()+'\n'+speechTts.toString()+'\n'+sameOriginTavernEvents.toString()+'\nexport '+openMeetingTTS.toString()+'\nexport const meetingSystemPrompt = ('+
         createMeetingSystemPrompt.toString()+')('+JSON.stringify(rule)+');\n';
     client.href='data:text/javascript;charset=utf-8,'+encodeURIComponent(moduleSource);
     host.append(client);
@@ -3026,8 +3344,8 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     readerNote(group,'录音会存进所选文件夹下的「Tavern Audio Speaker 录音库」。若浏览器拒绝访问，本次朗读会继续，新录音转存到站点音频库。要听原目录里的录音，请重新选择原来的上一级文件夹。');
     button('使用浏览器站点音频库',async()=>{stop();await library.useBrowser();updateLocation();});
     readerNote(group,'切回这个浏览器、这个游戏站点的录音库。两种位置各自保留录音，切换后从所选位置读写，不会搬动旧文件。清除站点数据会清掉浏览器内的录音。切换会停止当前朗读。');
-    field('maxFiles','最多保留音频数','number');field('maxMiB','游戏录音容量上限（MiB）','number');
-    readerNote(group,'默认存到此浏览器的站点音频库，保留最近 100 MiB 游戏录音。写入新录音时按容量和数量清理最旧的录音，填 0 可取消对应上限。角色设定和参考录音单独保存。');
+    field('maxFiles','最多保留录音楼层数','number');field('maxMiB','游戏录音容量上限（MiB）','number');
+    readerNote(group,'默认在此浏览器保留最近 100 MiB 游戏录音。正文录音按整楼归档和淘汰，同楼所有备选算一楼。填 0 可取消对应上限。角色设定和参考录音单独保存。');
 
     const cfg = () => readerConfig(getContext());
     group=peopleGroup;
@@ -3663,7 +3981,11 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
         const result={...row,language:supplied.language || row.language,tone:supplied.tone || row.tone};
         const explicit=speechTts(supplied.tts);
         const tts={...row.tts,...explicit};
-        if(supplied.tone && !explicit?.instructions)delete tts.instructions;
+        if(explicit?.text && !explicit.segments)delete tts.segments;
+        if(supplied.tone && !explicit?.instructions){
+            delete tts.instructions;
+            if(tts.segments && !explicit?.segments)tts.segments=tts.segments.map(({text})=>({text}));
+        }
         result.tts=speechTts(tts);
         if(savedPlan && row.voiceGuide){
             const actor=(row.speakerId && settings.profiles.find(p=>p.actorId===row.speakerId)) || findProfile(settings.profiles,row.speaker);
@@ -3756,19 +4078,81 @@ function audioQueue(runtime) {
     };
 }
 
-function storyMessageIdentity(chat,message,floor){
+const storyExtraKey='tavernAudioSpeaker';
+const storyIdPattern=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
+
+function storyStamp(message,swipe=message.swipe_id || 0){
+    const value=message.swipe_info?.[swipe]?.extra?.[storyExtraKey] ??
+        (swipe===(message.swipe_id || 0) ? message.extra?.[storyExtraKey] : undefined);
+    return typeof value?.floorId==='string' && storyIdPattern.test(value.floorId) &&
+        typeof value?.replyId==='string' && storyIdPattern.test(value.replyId) ? value : null;
+}
+
+function storyLegacyIdentity(chat,message,floor){
     const swipe=message.swipe_id || 0;
     const sent=message.send_date || message.swipe_info?.[swipe]?.send_date;
     return [chat,message.node || (sent ? ['sent',message.name || '',sent] : floor),swipe,'story'];
 }
 
+function storyMessageIdentity(chat,message,floor){
+    const stamp=storyStamp(message);
+    return stamp ? [chat,['floor',stamp.floorId],stamp.replyId,'story'] : storyLegacyIdentity(chat,message,floor);
+}
+
+function storyReplyRoster(message){
+    const count=message.swipes?.length || 1;
+    const groups=new Map();
+    for(let i=0;i<count;i++){
+        const stamp=storyStamp(message,i);
+        if(!stamp)continue;
+        const replies=groups.get(stamp.floorId) || new Set();
+        replies.add(stamp.replyId);
+        groups.set(stamp.floorId,replies);
+    }
+    return groups;
+}
+
+// Both hosts mirror the selected swipe's extra on the message itself.
+function captureStoryStamp(context,message){
+    const swipe=message.swipe_id || 0;
+    const existing=storyStamp(message,swipe);
+    const count=message.swipes?.length || 1;
+    const others=Array.from({length:count},(_,i)=>storyStamp(message,i));
+    const group=others.find(Boolean);
+    const duplicate=existing && others.slice(0,swipe).some(stamp=>stamp?.floorId===existing.floorId && stamp.replyId===existing.replyId);
+    if(existing && !duplicate)return {stamp:existing};
+    const save=context.saveChat || context.saveChatConditional;
+    if(typeof save!=='function')return {};
+    const stamp={floorId:existing?.floorId || group?.floorId || crypto.randomUUID(),replyId:crypto.randomUUID()};
+    const previous=message.extra?.[storyExtraKey];
+    const extra={...message.extra,[storyExtraKey]:stamp};
+    const infos=Array.isArray(message.swipe_info) ? [...message.swipe_info] : [];
+    const oldInfo=infos[swipe];
+    infos[swipe]={...oldInfo,extra:{...(oldInfo?.extra || message.extra),[storyExtraKey]:stamp}};
+    message.extra=extra;
+    message.swipe_info=infos;
+    const ready=Promise.resolve().then(()=>save.call(context)).catch(error=>{
+        if(infos[swipe]?.extra?.[storyExtraKey]===stamp){
+            if(oldInfo?.extra && Object.hasOwn(oldInfo.extra,storyExtraKey))
+                infos[swipe].extra[storyExtraKey]=oldInfo.extra[storyExtraKey];
+            else delete infos[swipe].extra[storyExtraKey];
+        }
+        if(message.extra?.[storyExtraKey]===stamp){
+            if(previous===undefined)delete message.extra[storyExtraKey];
+            else message.extra[storyExtraKey]=previous;
+        }
+        throw error;
+    });
+    return {stamp,ready};
+}
+
 async function legacyStoryProgress(source,library){
-    const [chat,id,swipe]=source.identity;
-    if(!Array.isArray(id) || !source.raw)return;
+    const [chat,id,swipe]=source.legacyIdentity || source.identity;
+    if(!source.raw || (!source.legacyIdentity && !Array.isArray(id)))return;
     const fingerprint=await readingHash(source.raw);
-    for(const floor of [source.floor,source.floor+1,source.floor-1]){
-        if(floor<0)continue;
-        const identity=[chat,floor,swipe,'story'];
+    const identities=[...(source.legacyIdentity ? [source.legacyIdentity] : []),
+        ...[source.floor,source.floor+1,source.floor-1].filter(floor=>floor>=0).map(floor=>[chat,floor,swipe,'story'])];
+    for(const identity of identities){
         const progress=await library.record('progress-'+await readingHash(identity));
         if(progress?.source===fingerprint)return {identity,progress};
     }
@@ -3985,11 +4369,27 @@ function enqueueStoryAudioBatches(pages,slots,runtime,startAnchor){
 
 async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,onMark,legacyRecording}={}) {
     const {cfg,library,signal}=runtime;
+    const archive=source.archive && library.saveStoryArchive ? source.archive : null;
     const refreshRecording=cfg.extractor!=='off' && cfg.llmUrl && cfg.llmModel;
-    runtime={...runtime,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
+    const staged=new Map(), records={}, legacyRecordings=new Set();
+    let stagedBytes=0, tooLarge=false, archiveChanged=false;
+    const limit=cfg.maxMiB ? cfg.maxMiB*1048576 : Infinity;
+    const audioLibrary=archive ? {...library,
+        clip:key=>staged.get(key) || library.clip(key),
+        saveClip(key,blob){
+            if(tooLarge || staged.has(key))return;
+            stagedBytes+=blob.size;
+            if(stagedBytes>limit){tooLarge=true;staged.clear();}
+            else staged.set(key,blob);
+        }
+    } : library;
+    runtime={...runtime,library:audioLibrary,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
+    if(archive)await library.pinStory(archive.floor.key,signal);
+    const archivedRows=archive && await library.readStoryArchive(archive.floor,archive.replyId,cfg.mode);
     const [paragraphs,legacy]=await Promise.all([storyParagraphs(source,cfg),legacyStoryProgress(source,library)]);
-    if(legacy){
-        const old=await storyParagraphs({...source,identity:legacy.identity},cfg);
+    const former=legacy?.identity || source.legacyIdentity;
+    if(former){
+        const old=await storyParagraphs({...source,identity:former},cfg);
         paragraphs.forEach((p,i)=>{p.legacy=old[i];});
     }
     signal.throwIfAborted();
@@ -4009,13 +4409,15 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         mark(p.anchor,'合成中');
         const hashes={};
         let checkpoint=Promise.resolve();
+        const paragraphRecord=()=>({chunks,hashes:{...hashes},...(cfg.voxPerformance && {voxPerformance:true}),
+            ...(refreshRecording && {planKey:p.key})});
         const jobs=(slot.batchAudio || chunks.map((row,i)=>queue.get(i,row))).map((job,i)=>job.then(async clip=>{
             hashes[i]=slot.hashes?.[i] ?? queue.hash(i);
+            if(archive)return clip;
             // Commit each playable clip before handing it to playback. Other clips may be interrupted.
             const write=checkpoint.then(()=>{
                 signal.throwIfAborted();
-                return library.saveRecord(p.recordingKey,{chunks,hashes:{...hashes},...(cfg.voxPerformance && {voxPerformance:true}),
-                    ...(refreshRecording && {planKey:p.key})});
+                return library.saveRecord(p.recordingKey,paragraphRecord());
             });
             checkpoint=write.catch(()=>{});
             await write;
@@ -4025,15 +4427,22 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         function release(i){jobs[i]=null;queue.release(i);}
         const saved=Promise.all(jobs).then(async()=>{
             signal.throwIfAborted();
-            if(cfg.maxFiles || cfg.maxMiB){
+            if(archive){
+                records[p.recordingKey]=paragraphRecord();
+                archiveChanged=true;
+                mark(p.anchor,'已生成');
+                return;
+            }
+            if(cfg.maxMiB){
                 const retained=await library.record(p.recordingKey);
                 if(Object.keys(retained?.hashes||{}).length!==chunks.length){mark(p.anchor,'录音待补齐');return;}
             }else chunks.forEach((_,i)=>release(i));
             mark(p.anchor,'已存录音');
         });
+        slot.saved=saved;
         saved.catch(()=>mark(p.anchor,'合成未完成'));
         return {chunks,async get(i){
-            const clip=jobs[i] ? await jobs[i] : (hashes[i] && await library.clip(hashes[i])) || await queue.get(i,chunks[i]);
+            const clip=jobs[i] ? await jobs[i] : (hashes[i] && await audioLibrary.clip(hashes[i])) || await queue.get(i,chunks[i]);
             if(i===chunks.length-1)await saved;
             return clip;
         },release(i){
@@ -4044,14 +4453,17 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     let oldRecording;
     const fallbackRecordings=new Map();
     async function readRecording(p){
+        if(archivedRows?.[p.recordingKey])return {...archivedRows[p.recordingKey],hashes:{...archivedRows[p.recordingKey].hashes}};
         let record=await library.record(p.recordingKey);
+        if(archive && record?.chunks?.length)legacyRecordings.add(p.recordingKey);
         if(!record && p.legacy){
             const old=await library.record(p.legacy.recordingKey);
             if(old?.chunks?.length){
                 signal.throwIfAborted();
                 record={...old};
                 if(old.planKey===p.legacy.key)record.planKey=p.key;
-                await library.saveRecord(p.recordingKey,record);
+                if(archive)legacyRecordings.add(p.legacy.recordingKey);
+                else await library.saveRecord(p.recordingKey,record);
             }
         }
         if(!record && legacyRecording){
@@ -4076,7 +4488,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
             queue??=audioQueue(runtime);
             const restored=await queue.get(i,chunks[i]);
             record.hashes[i]=queue.hash(i);
-            await library.saveRecord(p.recordingKey,record);
+            if(!archive)await library.saveRecord(p.recordingKey,record);
             return restored;
         },release(i){queue?.release(i);}};
     }
@@ -4097,7 +4509,13 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 const expected=previous ? legacyVoxQueue : queue;
                 const exact=await Promise.all(record.chunks.map(async(row,i)=>{
                     const hash=record.hashes?.[i];
-                    return hash ? hash===await expected.identify(row) && (!previous || Boolean(await library.clip(hash))) : !previous;
+                    if(!hash)return !previous;
+                    if(hash!==await expected.identify(row))return false;
+                    if((previous || archive) && !await library.clip(hash)){
+                        if(previous)return false;
+                        delete record.hashes[i];
+                    }
+                    return true;
                 }));
                 if(!exact.every(Boolean))return;
             }catch{ return; }
@@ -4107,6 +4525,10 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 return;
             }
             if(record.chunks.every((_,i)=>record.hashes[i])){
+                if(archive){
+                    records[p.recordingKey]=record;
+                    if(!archivedRows?.[p.recordingKey])archiveChanged=true;
+                }
                 slots[p.anchor].resolve(recordingTrack(p,record,true));
             }else{
                 slots[p.anchor].chunks=record.chunks.map(row=>({...row,anchor:p.anchor}));
@@ -4176,7 +4598,25 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     complete.catch(error=>{slots.forEach((slot,i)=>{
         if(!slot.state){mark(i,'提取未完成');slot.reject(error);}
     });});
-    return {group,complete,observe(fn){listener=fn;slots.forEach((slot,i)=>{if(slot.state)fn(i,slot.state);});}};
+    const archiveResult=archive && !archived ? complete.then(async()=>{
+        await Promise.all(slots.map(slot=>slot.saved));
+        if(!archiveChanged || Object.keys(records).length!==paragraphs.length)return;
+        if(tooLarge)return 'oversize';
+        signal.throwIfAborted();
+        const progressKey='progress-'+await readingHash(source.identity);
+        signal.throwIfAborted();
+        const liveReplies=archive.liveReplies();
+        const result=await library.saveStoryArchive({floor:archive.floor,reply:archive.replyId,mode:cfg.mode,records,staged,legacyRecordings,
+            progressKey,liveReplies,valid:archive.valid},{maxFloors:cfg.maxFiles,maxMiB:cfg.maxMiB});
+        if(result==='saved'){
+            staged.clear();
+            paragraphs.forEach(p=>mark(p.anchor,'已存录音'));
+        }
+        return result;
+    }).catch(error=>{
+        if(!signal.aborted){diagnosticError('storage',error);return 'failed';}
+    }) : Promise.resolve();
+    return {group,complete,archiveResult,observe(fn){listener=fn;slots.forEach((slot,i)=>{if(slot.state)fn(i,slot.state);});}};
 }
 
 // A workflow owns its node names. Only the chosen scalar input values change.
@@ -4649,7 +5089,7 @@ async function wholeMeetingClip(plan,runtime){
     const roundConfig={...cfg,forWholeRound:true};
     roundConfig.voxPerformance=usesVoxCPM(settings,roundConfig);
     const cast=[],lines=[],roles=new Map(),speakers=[];
-    for(const row of plan.segments){
+    for(const row of plan.segments.flatMap(speechSynthesisRows)){
         const preset=speakerPreset(row.speaker);
         let id;
         if(preset)id='preset:'+preset.id;
@@ -5176,11 +5616,11 @@ function meetingSpeechRow(row, processing = 'provided') {
     const field = (value, fallback, limit) =>
         ((typeof value === 'string' && value.trim()) || fallback || '').trim().slice(0, limit);
     const transientSpeaker = {'路人男声':'UNKNOWN|男声','路人女声':'UNKNOWN|女声','路人':'UNKNOWN'}[tag?.[3]];
+    const tts=speechTts(row.tts);
     return {name, text,...(transientSpeaker && {transientSpeaker}),
         ...(typeof row.speakerId==='string' && row.speakerId.trim() && {speakerId:row.speakerId.trim().slice(0,128)}),
         language:field(row.language, tag?.[1], 32), tone:field(row.tone, tag?.[2], 100),
-        ...(row.tts && {tts:{...(typeof row.tts.text==='string' && {text:row.tts.text}),
-            ...(typeof row.tts.instructions==='string' && {instructions:row.tts.instructions})}})};
+        ...(tts && {tts})};
 }
 
 function liveMeetingPlayer({currentChat, prepare, prefetch, speak, restore, onOpen, onError, onStatus, modes = () => ['provided','extract']}) {
@@ -5424,6 +5864,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
     const library=openReadingLibrary(view,()=>{diagnosticEvent('storage','fallback',{reason:'permission'});configPanel.updateLocation();},
         error=>diagnosticError('storage',error));
     const controls=new Map(), subscriptions=[];
+    const knownStoryFloors=new Map();
     let active=null, ahead=null, live=null, readerPopup=null, frame=0, audioUrl='', scrollTimer, gestureUntil=0;
     let generationTimer;
     let generation=null, pendingStory=null, autoBar=null;
@@ -5473,6 +5914,67 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         cleanAudio();
     }
     function latestMessage(floor){return getContext().chat?.[floor];}
+    function makeSource(chat,msg,floor,pieces){
+        const legacyIdentity=storyLegacyIdentity(chat,msg,floor);
+        const {stamp,ready}=captureStoryStamp(getContext(),msg);
+        const source={floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:storyMessageIdentity(chat,msg,floor)};
+        if(!stamp)return source;
+        source.legacyIdentity=legacyIdentity;
+        const group={key:JSON.stringify([chat,stamp.floorId]),chat,floorId:stamp.floorId};
+        function messageForGroup(){
+            if(chatId()!==chat)return null;
+            const messages=getContext().chat;
+            const hinted=messages?.[source.floor];
+            if(hinted && storyReplyRoster(hinted).has(stamp.floorId))return hinted;
+            return messages?.find(message=>message && storyReplyRoster(message).has(stamp.floorId));
+        }
+        function liveReplies(){
+            const message=messageForGroup();
+            if(!message)return null;
+            const replies=storyReplyRoster(message).get(stamp.floorId);
+            // A host mirror may expose IDs for the selected swipe only.
+            return replies?.size===(message.swipes?.length || 1) ? replies : null;
+        }
+        function valid(){
+            const message=messageForGroup();
+            if(!message)return false;
+            const count=message.swipes?.length || 1;
+            for(let i=0;i<count;i++){
+                if(storyStamp(message,i)?.replyId!==stamp.replyId)continue;
+                const text=i===(message.swipe_id||0) ? message.mes : message.swipes[i];
+                if(text===source.raw)return true;
+            }
+            return false;
+        }
+        source.archive={floor:group,replyId:stamp.replyId,liveReplies,valid};
+        source.persist=Promise.resolve(ready).then(()=>{
+            const replies=liveReplies();
+            if(!replies || !valid())return;
+            knownStoryFloors.set(group.key,{group,liveReplies,replies});
+            reconcileFloor(group,replies,liveReplies);
+        },error=>{
+            diagnosticError('storage',error);
+            source.identity=legacyIdentity;
+            source.archive=null;
+            delete source.legacyIdentity;
+        });
+        return source;
+    }
+    function reconcileFloor(group,replies,liveReplies){
+        const expected=JSON.stringify([...replies].sort());
+        void library.reconcileStoryArchive(group,replies,()=>{
+            const actual=liveReplies();
+            return actual && JSON.stringify([...actual].sort())===expected;
+        }).catch(()=>{});
+    }
+    function reconcileStoryReplies(){
+        for(const entry of knownStoryFloors.values()){
+            const replies=entry.liveReplies();
+            if(!replies)continue;
+            if([...entry.replies].some(id=>!replies.has(id)))reconcileFloor(entry.group,replies,entry.liveReplies);
+            entry.replies=replies;
+        }
+    }
     function sourceOf(c){
         const msg=latestMessage(c.floor), chat=chatId();
         if(!chat || !msg?.mes || msg.is_system) throw new Error('等待酒馆同步本楼和存档编号。');
@@ -5485,7 +5987,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             pieces=storyPieces(c.root,msg.mes);
         }
         if(!pieces.length)throw new Error('本楼尚无可朗读正文。');
-        return {floor:c.floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:storyMessageIdentity(chat,msg,c.floor)};
+        return makeSource(chat,msg,c.floor,pieces);
     }
     function current(s){
         const {source}=s,chat=chatId();
@@ -5590,11 +6092,11 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         const msg=chat[floor];
         const pieces=publishedStory(msg.mes);
         if(!pieces.length)return;
-        const source={floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:storyMessageIdentity(chatId(),msg,floor)};
+        const source=makeSource(chatId(),msg,floor,pieces);
         const controller=new AbortController(),selected=settings();
         const job={source,controller,runAudio:s.rt.runAudio,options:JSON.stringify([s.cfg,selected])};
         ahead=job;
-        job.reader=openStoryPipeline(source,{...s.rt,settings:selected,key:key(selected),signal:controller.signal});
+        job.reader=Promise.resolve(source.persist).then(()=>openStoryPipeline(source,{...s.rt,settings:selected,key:key(selected),signal:controller.signal}));
         job.reader.catch(()=>{}); // An optional next floor cannot interrupt this one.
     }
     async function start(c,follow,anchor,restore=false,archived=false){
@@ -5620,6 +6122,8 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             else source.pieces[i].element.dataset.aistudioVoice=state;
         }
         try{
+            await source.persist;
+            if(!current(s))return;
             s.progressKey='progress-'+await readingHash(source.identity);
             s.sourceHash=await readingHash(source.raw);
             const saved=restore && (await library.record(s.progressKey) || (await legacyStoryProgress(source,library))?.progress);
@@ -5670,7 +6174,19 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
                 if(i===group.chunks.length){
                     s.played.add(position);
                     if(s.follow){s.control.status.textContent='等下一段到达阅读线。';return;}
-                    if(++position===s.source.pieces.length){stop('本楼朗读完毕。',true);startPendingStory();return;}
+                    if(++position===s.source.pieces.length){
+                        void s.reader.archiveResult.then(result=>{
+                            if(!valid())return;
+                            const status={
+                                oversize:'本楼朗读完毕。录音超过容量上限，本次未归档。',
+                                busy:'本楼朗读完毕。录音等待归档。',
+                                missing:'本楼朗读完毕。有录音片段失效，本次未归档。',
+                                failed:'本楼朗读完毕。录音归档失败。'
+                            };
+                            stop(status[result] || '本楼朗读完毕。',true);startPendingStory();
+                        });
+                        return;
+                    }
                     group=null;i=0;
                 }
                 next().catch(fail);
@@ -5954,8 +6470,12 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         if(generation && Number.isSafeInteger(floor) && floor>=0)generation.rendered=floor;
         schedule();
     });
-    listen(events.CHAT_CHANGED,()=>{clearGeneration();stop();autoBar?.remove();autoBar=null;stopPreview();readerPopup?.complete(null);configPanel.reload();refreshProfiles(true);schedule();});
-    for(const ev of ['MESSAGE_SENT','MESSAGE_UPDATED','MESSAGE_EDITED','MESSAGE_SWIPED','MESSAGE_DELETED'])listen(events[ev],schedule);
+    listen(events.CHAT_CHANGED,()=>{clearGeneration();stop();knownStoryFloors.clear();autoBar?.remove();autoBar=null;stopPreview();readerPopup?.complete(null);configPanel.reload();refreshProfiles(true);schedule();});
+    for(const ev of ['MESSAGE_SENT','MESSAGE_UPDATED','MESSAGE_EDITED'])listen(events[ev],schedule);
+    for(const ev of ['MESSAGE_SWIPED','MESSAGE_DELETED','MESSAGE_SWIPE_DELETED'])listen(events[ev],()=>{
+        reconcileStoryReplies();
+        schedule();
+    });
     sync();
     return {stop,...profileFields,guide:design.guide,editProfile(p){profileFields.editProfile(p);design.editProfile(p);},
         builtinWorkflowSettings:connection=>builtinWorkflowSettings(settings(),connection,workflows),

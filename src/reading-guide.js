@@ -48,7 +48,7 @@ function meetingGuides(parent,rule,licenseComment='') {
     client.textContent='下载调用文件 meeting-client.js';
     client.download='meeting-client.js';
     const moduleSource=licenseComment+'\nconst dossierLabels='+JSON.stringify(dossierLabels)+';\n'+
-        speakerDossier.toString()+'\n'+meetingProfiles.toString()+'\n'+sameOriginTavernEvents.toString()+'\nexport '+openMeetingTTS.toString()+'\nexport const meetingSystemPrompt = ('+
+        speakerDossier.toString()+'\n'+meetingProfiles.toString()+'\n'+speechTts.toString()+'\n'+sameOriginTavernEvents.toString()+'\nexport '+openMeetingTTS.toString()+'\nexport const meetingSystemPrompt = ('+
         createMeetingSystemPrompt.toString()+')('+JSON.stringify(rule)+');\n';
     client.href='data:text/javascript;charset=utf-8,'+encodeURIComponent(moduleSource);
     host.append(client);

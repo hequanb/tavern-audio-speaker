@@ -84,7 +84,7 @@ test('reading keeps the text returned by the prompt and splits it without cuttin
         return JSON.stringify([
             {id:0,tts:{instructions,text:'[sigh]我以为你不来了。(突然笑起来)原来你到了！'}},
             {id:1,summary:'走廊静了。',tts:{text:'[sigh]走廊静了。'}},
-            {id:2,summary:'走廊静了。',tts:{instructions,text:'[sigh]'+source[2].text}},
+            {id:2,summary:'走廊静了。',tts:{instructions,text:'[sigh]'+source[2].text,segments:[{text:'不完整的片段'},{}]}},
             {id:3,tts:{instructions,text:customCues+'停一下。'}}
         ]);
     });
@@ -123,6 +123,57 @@ test('speech requests use the prepared text with or without recognized Vox metad
     ]);
     const queue=api.audioQueue({settings:other,cfg:otherConfig});
     assert.notEqual(await queue.identify(row,{}),await queue.identify({...row,tts:{instructions:row.tts.instructions}},{}));
+});
+
+test('one story line can use two instructions and reuse an unchanged synthesis segment',async t=>{
+    const original='我还以为你不来了……太好了！';
+    const first={text:'[sigh]我还以为你不来了……',instructions:'低声说，有些失落'};
+    const second={text:'太好了！',instructions:'语气转为轻快'};
+    const edited={...second,instructions:'开心地喊出来'};
+    const cfg={...api.readerDefaults,engine:'vox',voxPerformance:true,llmUrl:'https://llm.example.test/v1',llmModel:'test'};
+    const floor={key:'test-floor',chat:'segments',floorId:'test-floor'};
+    const source={floor:0,identity:['segments',0],pieces:[{name:'林舟',text:original}],
+        archive:{floor,replyId:'reply',liveReplies:()=>new Set(['reply']),valid:()=>true}};
+    const clips=new Map(),records=new Map(),calls=[];
+    let archive;
+    const library={clip:key=>clips.get(key),record:key=>records.get(key),saveRecord:(key,value)=>records.set(key,value),
+        pinStory(){},readStoryArchive:()=>archive,saveStoryArchive({records,staged}){
+            for(const [key,blob] of staged)clips.set(key,blob);
+            archive=structuredClone(records);
+            return 'saved';
+        }};
+    const settings={transport:'speech',endpoint:'https://speech.example.test/v1/audio/speech',model:'VoxCPM2',voice:'narration',profiles:[]};
+    t.mock.method(globalThis,'fetch',async(url,request)=>{
+        const body=JSON.parse(request.body);
+        if(new URL(url).hostname==='llm.example.test'){
+            const [system,input]=body.messages;
+            const [line]=JSON.parse(input.content).paragraphs;
+            assert.equal(line.text,original);
+            assert.equal(line.quoted,true);
+            if(system.content!=='调整后半段语气')assert.match(system.content,/tts\.segments/u);
+            const segments=[first,system.content==='调整后半段语气' ? edited : second];
+            const content=JSON.stringify([{id:line.id,tts:{text:'完整文本仅供旧格式回退',segments}}]);
+            return Response.json({choices:[{message:{content}}]});
+        }
+        calls.push({text:body.input,instructions:body.instructions,voice:body.voice});
+        return new Response('RIFF....WAVE'+body.input,{headers:{'content-type':'audio/wav'}});
+    });
+    const runtime={cfg,settings,library,signal:new AbortController().signal,getContext:()=>({}),rememberPeople(){}};
+    async function listen(config){
+        const reader=await api.openStoryPipeline(source,{...runtime,cfg:config});
+        const track=await reader.group(0);
+        assert.deepEqual(track.chunks.map(c=>c.anchor),[0,0]);
+        for(const [i,{text}] of [first,second].entries())
+            assert.equal(await (await track.get(i)).slice(12).text(),text);
+        assert.equal(await reader.archiveResult,'saved');
+        assert.equal(Object.values(archive)[0].chunks.length,2);
+    }
+    await listen(cfg);
+    const byText=(a,b)=>a.text.localeCompare(b.text);
+    assert.deepEqual(calls.toSorted(byText),[first,second].map(segment=>({...segment,voice:'narration'})).sort(byText));
+    await listen({...cfg,promptPreset:{systems:{original:'调整后半段语气'}}});
+    assert.equal(calls.length,3);
+    assert.deepEqual(calls[2],{...edited,voice:'narration'});
 });
 
 test('all extracted paragraphs are synthesized and saved before playback asks for audio', {timeout:5000},async t=>{
@@ -299,10 +350,12 @@ test('a client in the SillyTavern page sends one ordered round through the host 
     const page={location:{origin:'https://tavern.example.test'},SillyTavern:{getContext:()=>({eventSource:bus})},crypto,
         setInterval,clearInterval,addEventListener(){},removeEventListener(){},postMessage(){assert.fail('used window transport');}};
     const speech=openMeetingTTS(page);
-    speech.submitRound('fixture',[{speaker:'甲',text:'先走。'},{speaker:'乙',text:'等一下。'}],{processing:'provided'});
+    const segments=[{text:'等一下。',instructions:'先压低声音'},{text:'还有一件事。'}];
+    speech.submitRound('fixture',[{speaker:'甲',text:'先走。'},{speaker:'乙',text:'等一下。还有一件事。',tts:{segments}}],{processing:'provided'});
     await Promise.resolve();
     speech.close();
     assert.deepEqual(received.map(d=>d.phase),['open','round','read','read','close']);
+    assert.deepEqual(received[1].rows[1].tts,{segments});
     assert.deepEqual(received.filter(d=>d.phase==='read').map(d=>d.anchor),[0,1]);
 });
 
@@ -438,6 +491,14 @@ test('default male and female voices use different embedded references on a save
     assert.notEqual(male,female);
     assert.ok(male.startsWith('test-voices/ref-') && female.startsWith('test-voices/ref-'));
     assert.deepEqual([from(requests[2],requests[2][2].inputs.audio_1),from(requests[2],requests[2][2].inputs.audio_2)],[male,female]);
+    const segments=[{text:'先等一下。',instructions:'低声提醒'},{text:'现在走！',instructions:'急促地喊'}];
+    await api.wholeMeetingClip({segments:[{...rows[0],tts:{segments}}]},{settings:current,cfg:{...cfg,speakerPauseMs:0},key:'',
+        signal:new AbortController().signal,library:{clip:async()=>null,saveClip:async()=>{}}});
+    const round=requests[3];
+    const generated=Object.values(round).filter(node=>node.class_type==='RunningHub_VoxCPM_MultiSpeaker_ListReference');
+    assert.deepEqual(generated.map(({inputs})=>[inputs.script,inputs.speaker_controls,from(round,inputs.audio_1)]),
+        segments.map(({text,instructions})=>['[spk1]'+text,'[spk1]'+instructions,male]));
+    assert.equal(round[2].class_type,'AudioConcat');
 });
 
 test('the public plugin answers the story bridge and reads only verified visible paragraphs',async()=>{

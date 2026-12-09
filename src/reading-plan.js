@@ -225,10 +225,26 @@ const voxInlineTags = [
     'Surprise-wa', 'Surprise-yo', 'Dissatisfaction-hnn'
 ];
 
-function speechTts(input) {
-    const text=typeof input?.text==='string' ? input.text.trim() : '';
-    const instructions=typeof input?.instructions==='string' ? input.instructions.trim() : '';
-    if(text || instructions)return {...(text && {text}),...(instructions && {instructions})};
+export function speechTts(input) {
+    function fields(value){
+        const text=typeof value?.text==='string' ? value.text.trim() : '';
+        const instructions=typeof value?.instructions==='string' ? value.instructions.trim() : '';
+        return {...(text && {text}),...(instructions && {instructions})};
+    }
+    const tts=fields(input);
+    if(Array.isArray(input?.segments) && input.segments.length){
+        const segments=Array.from(input.segments,fields);
+        if(segments.every(segment=>segment.text))tts.segments=segments;
+    }
+    if(tts.text || tts.instructions || tts.segments)return tts;
+}
+
+function speechSynthesisRows(row){
+    const tts=row.tts;
+    if(!tts?.segments?.length)return [row];
+    return tts.segments.map(segment=>({...row,tts:{
+        ...(tts.instructions && {instructions:tts.instructions}),...segment
+    }}));
 }
 
 function splitPreparedSpeech(text,limit) {
@@ -259,6 +275,10 @@ function splitPreparedSpeech(text,limit) {
 }
 
 function splitSpeechSegments(row,limit) {
+    return speechSynthesisRows(row).flatMap(part=>splitSpeechRow(part,limit));
+}
+
+function splitSpeechRow(row,limit) {
     if(row.tts?.text)return splitPreparedSpeech(row.tts.text,limit).map(text=>
         text===row.tts.text ? row : {...row,tts:{...row.tts,text}});
     let end=0;
@@ -372,6 +392,7 @@ function voxStoryExtractionPreset(mode) {
         '3. 参考音频负责提供音色。指令只写可听见的演法，如语速、停顿、音量、重音、呼吸、发声动作。省略性别、年龄感、音区、嗓音质感、无声动作、人物背景和台词正文。',
         '4. 使用一行连贯的中文短语，可用逗号分隔，长度目标约为 12 到 35 个汉字。演绎指令放在合法的 JSON 字符串中，字符串内容不加圆括号、重复引号、字段标题或换行。节点会负责加外层圆括号，参考音频和台词由插件另传。',
         '5. tts.text 返回完整的待朗读文字。采用旁白摘要时用 summary 作为底稿，其他情况用原文。需要叹气、笑声等副语言表现时，用 [sigh]、[laughing] 这类方括号标签，放在实际发生的位置。同一段可以放多个标签（这两个只是示例，不限固定名单）。行内 () 目前仅用于显式实验，不要把它当成已经验证的逐句语气控制指令。除插入标签和把原有半角方括号转为全角外，完整保留待朗读文字、标点和空白。',
+        '6. 同一个朗读项需要分次合成时，可以给出 tts.segments，按朗读顺序列出每次合成的 text 和可选的 instructions。示例 {"tts":{"segments":[{"text":"我还以为你不来了……","instructions":"低声说，有些失落"},{"text":"太好了！","instructions":"语气转为轻快"}]}}。各段使用同一角色和参考录音，连起来覆盖实际要读的全文。分段用的文字也可以在相应位置加演绎标记。用 tts.segments 时，无须再返回完整 tts.text；某段未写 instructions 时可沿用顶层 tts.instructions。',
         '',
         '### 三、输出示例',
         '只参考结构和粒度，按实际输入生成。只输出 JSON 数组。',

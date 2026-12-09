@@ -6,6 +6,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
     const library=openReadingLibrary(view,()=>{diagnosticEvent('storage','fallback',{reason:'permission'});configPanel.updateLocation();},
         error=>diagnosticError('storage',error));
     const controls=new Map(), subscriptions=[];
+    const knownStoryFloors=new Map();
     let active=null, ahead=null, live=null, readerPopup=null, frame=0, audioUrl='', scrollTimer, gestureUntil=0;
     let generationTimer;
     let generation=null, pendingStory=null, autoBar=null;
@@ -55,6 +56,67 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         cleanAudio();
     }
     function latestMessage(floor){return getContext().chat?.[floor];}
+    function makeSource(chat,msg,floor,pieces){
+        const legacyIdentity=storyLegacyIdentity(chat,msg,floor);
+        const {stamp,ready}=captureStoryStamp(getContext(),msg);
+        const source={floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:storyMessageIdentity(chat,msg,floor)};
+        if(!stamp)return source;
+        source.legacyIdentity=legacyIdentity;
+        const group={key:JSON.stringify([chat,stamp.floorId]),chat,floorId:stamp.floorId};
+        function messageForGroup(){
+            if(chatId()!==chat)return null;
+            const messages=getContext().chat;
+            const hinted=messages?.[source.floor];
+            if(hinted && storyReplyRoster(hinted).has(stamp.floorId))return hinted;
+            return messages?.find(message=>message && storyReplyRoster(message).has(stamp.floorId));
+        }
+        function liveReplies(){
+            const message=messageForGroup();
+            if(!message)return null;
+            const replies=storyReplyRoster(message).get(stamp.floorId);
+            // A host mirror may expose IDs for the selected swipe only.
+            return replies?.size===(message.swipes?.length || 1) ? replies : null;
+        }
+        function valid(){
+            const message=messageForGroup();
+            if(!message)return false;
+            const count=message.swipes?.length || 1;
+            for(let i=0;i<count;i++){
+                if(storyStamp(message,i)?.replyId!==stamp.replyId)continue;
+                const text=i===(message.swipe_id||0) ? message.mes : message.swipes[i];
+                if(text===source.raw)return true;
+            }
+            return false;
+        }
+        source.archive={floor:group,replyId:stamp.replyId,liveReplies,valid};
+        source.persist=Promise.resolve(ready).then(()=>{
+            const replies=liveReplies();
+            if(!replies || !valid())return;
+            knownStoryFloors.set(group.key,{group,liveReplies,replies});
+            reconcileFloor(group,replies,liveReplies);
+        },error=>{
+            diagnosticError('storage',error);
+            source.identity=legacyIdentity;
+            source.archive=null;
+            delete source.legacyIdentity;
+        });
+        return source;
+    }
+    function reconcileFloor(group,replies,liveReplies){
+        const expected=JSON.stringify([...replies].sort());
+        void library.reconcileStoryArchive(group,replies,()=>{
+            const actual=liveReplies();
+            return actual && JSON.stringify([...actual].sort())===expected;
+        }).catch(()=>{});
+    }
+    function reconcileStoryReplies(){
+        for(const entry of knownStoryFloors.values()){
+            const replies=entry.liveReplies();
+            if(!replies)continue;
+            if([...entry.replies].some(id=>!replies.has(id)))reconcileFloor(entry.group,replies,entry.liveReplies);
+            entry.replies=replies;
+        }
+    }
     function sourceOf(c){
         const msg=latestMessage(c.floor), chat=chatId();
         if(!chat || !msg?.mes || msg.is_system) throw new Error('等待酒馆同步本楼和存档编号。');
@@ -67,7 +129,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             pieces=storyPieces(c.root,msg.mes);
         }
         if(!pieces.length)throw new Error('本楼尚无可朗读正文。');
-        return {floor:c.floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:storyMessageIdentity(chat,msg,c.floor)};
+        return makeSource(chat,msg,c.floor,pieces);
     }
     function current(s){
         const {source}=s,chat=chatId();
@@ -172,11 +234,11 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         const msg=chat[floor];
         const pieces=publishedStory(msg.mes);
         if(!pieces.length)return;
-        const source={floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces,identity:storyMessageIdentity(chatId(),msg,floor)};
+        const source=makeSource(chatId(),msg,floor,pieces);
         const controller=new AbortController(),selected=settings();
         const job={source,controller,runAudio:s.rt.runAudio,options:JSON.stringify([s.cfg,selected])};
         ahead=job;
-        job.reader=openStoryPipeline(source,{...s.rt,settings:selected,key:key(selected),signal:controller.signal});
+        job.reader=Promise.resolve(source.persist).then(()=>openStoryPipeline(source,{...s.rt,settings:selected,key:key(selected),signal:controller.signal}));
         job.reader.catch(()=>{}); // An optional next floor cannot interrupt this one.
     }
     async function start(c,follow,anchor,restore=false,archived=false){
@@ -202,6 +264,8 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             else source.pieces[i].element.dataset.aistudioVoice=state;
         }
         try{
+            await source.persist;
+            if(!current(s))return;
             s.progressKey='progress-'+await readingHash(source.identity);
             s.sourceHash=await readingHash(source.raw);
             const saved=restore && (await library.record(s.progressKey) || (await legacyStoryProgress(source,library))?.progress);
@@ -252,7 +316,19 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
                 if(i===group.chunks.length){
                     s.played.add(position);
                     if(s.follow){s.control.status.textContent='等下一段到达阅读线。';return;}
-                    if(++position===s.source.pieces.length){stop('本楼朗读完毕。',true);startPendingStory();return;}
+                    if(++position===s.source.pieces.length){
+                        void s.reader.archiveResult.then(result=>{
+                            if(!valid())return;
+                            const status={
+                                oversize:'本楼朗读完毕。录音超过容量上限，本次未归档。',
+                                busy:'本楼朗读完毕。录音等待归档。',
+                                missing:'本楼朗读完毕。有录音片段失效，本次未归档。',
+                                failed:'本楼朗读完毕。录音归档失败。'
+                            };
+                            stop(status[result] || '本楼朗读完毕。',true);startPendingStory();
+                        });
+                        return;
+                    }
                     group=null;i=0;
                 }
                 next().catch(fail);
@@ -536,8 +612,12 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         if(generation && Number.isSafeInteger(floor) && floor>=0)generation.rendered=floor;
         schedule();
     });
-    listen(events.CHAT_CHANGED,()=>{clearGeneration();stop();autoBar?.remove();autoBar=null;stopPreview();readerPopup?.complete(null);configPanel.reload();refreshProfiles(true);schedule();});
-    for(const ev of ['MESSAGE_SENT','MESSAGE_UPDATED','MESSAGE_EDITED','MESSAGE_SWIPED','MESSAGE_DELETED'])listen(events[ev],schedule);
+    listen(events.CHAT_CHANGED,()=>{clearGeneration();stop();knownStoryFloors.clear();autoBar?.remove();autoBar=null;stopPreview();readerPopup?.complete(null);configPanel.reload();refreshProfiles(true);schedule();});
+    for(const ev of ['MESSAGE_SENT','MESSAGE_UPDATED','MESSAGE_EDITED'])listen(events[ev],schedule);
+    for(const ev of ['MESSAGE_SWIPED','MESSAGE_DELETED','MESSAGE_SWIPE_DELETED'])listen(events[ev],()=>{
+        reconcileStoryReplies();
+        schedule();
+    });
     sync();
     return {stop,...profileFields,guide:design.guide,editProfile(p){profileFields.editProfile(p);design.editProfile(p);},
         builtinWorkflowSettings:connection=>builtinWorkflowSettings(settings(),connection,workflows),

@@ -234,8 +234,8 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     readerNote(group,'录音会存进所选文件夹下的「Tavern Audio Speaker 录音库」。若浏览器拒绝访问，本次朗读会继续，新录音转存到站点音频库。要听原目录里的录音，请重新选择原来的上一级文件夹。');
     button('使用浏览器站点音频库',async()=>{stop();await library.useBrowser();updateLocation();});
     readerNote(group,'切回这个浏览器、这个游戏站点的录音库。两种位置各自保留录音，切换后从所选位置读写，不会搬动旧文件。清除站点数据会清掉浏览器内的录音。切换会停止当前朗读。');
-    field('maxFiles','最多保留音频数','number');field('maxMiB','游戏录音容量上限（MiB）','number');
-    readerNote(group,'默认存到此浏览器的站点音频库，保留最近 100 MiB 游戏录音。写入新录音时按容量和数量清理最旧的录音，填 0 可取消对应上限。角色设定和参考录音单独保存。');
+    field('maxFiles','最多保留录音楼层数','number');field('maxMiB','游戏录音容量上限（MiB）','number');
+    readerNote(group,'默认在此浏览器保留最近 100 MiB 游戏录音。正文录音按整楼归档和淘汰，同楼所有备选算一楼。填 0 可取消对应上限。角色设定和参考录音单独保存。');
 
     const cfg = () => readerConfig(getContext());
     group=peopleGroup;
