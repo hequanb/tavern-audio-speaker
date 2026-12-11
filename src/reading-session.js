@@ -1,3 +1,4 @@
+import { rawDebugMeetingScope, speechDebugSource, rawDebugCache } from './raw-debug.js';
 function bindVoice(profile) {
     const voice=roleVoice(profile);
     return voice.voice || voice.referenceAudio ? {...profile,...voice} : null;
@@ -355,7 +356,7 @@ function speechDirection(segment,profile,settings,cfg,language) {
     return joinVoxDirections(daily,segment.tone || '') || settings.instructions?.trim() || '';
 }
 
-function speechInput(segment,profile,settings,cfg) {
+function speechInput(segment,profile,settings,cfg,debugScope) {
     const language=segment.language || profile.language || '';
     const fish=(cfg.engine || ttsEngine(settings,cfg))==='fish';
     const marked=segment.tts?.text;
@@ -363,14 +364,15 @@ function speechInput(segment,profile,settings,cfg) {
         ? fishText(segment.text,roleFishTags(profile),segment.tone) : segment.text);
     const tone=fish ? (settings.transport==='comfy'?segment.tone || '':'')
         : speechDirection(segment,profile,settings,cfg,language);
-    return {profile,text,tone,language,...(marked && {fishScript:marked})};
+    const debugSource=speechDebugSource(segment,profile,debugScope);
+    return {profile,text,tone,language,...(debugSource && {debugSource}),...(marked && {fishScript:marked})};
 }
 
-function renderSpeech(segment,profile,settings,cfg,key,signal) {
-    const input=speechInput(segment,profile,settings,cfg);
+function renderSpeech(segment,profile,settings,cfg,key,signal,debugScope) {
+    const input=speechInput(segment,profile,settings,cfg,debugScope);
     if(settings.transport==='comfy')return callComfyWorkflow(cfg.speechWorkflow,{settings,...input,key,signal});
     if(cfg.template)return templateRequest(cfg.template,settings,input,profile,key,signal);
-    return synthesize({settings,profile,text:input.text,instructions:input.tone,key,signal,
+    return synthesize({settings,profile,text:input.text,instructions:input.tone,key,signal,debugSource:input.debugSource,
         tagEngine:(cfg.engine || ttsEngine(settings,cfg))==='fish'});
 }
 
@@ -433,6 +435,7 @@ function meetingQueue(rows, plan, runtime, rememberPeople, candidates=[]) {
 
 function prepareMeetingRound(rows, runtime, rememberPeople, processing='provided') {
     runtime.signal.throwIfAborted();
+    runtime.debugScope=rawDebugMeetingScope(runtime.archiveKey);
     const units = readingUnits(rows);
     if(processing==='extract')return extractMeetingRound(rows,units,runtime,rememberPeople);
     const metadata = units.map(({anchor},id)=>({id,language:rows[anchor].language,tone:rows[anchor].tone,tts:rows[anchor].tts}));
@@ -548,9 +551,9 @@ async function extractMeetingRound(rows,units,runtime,rememberPeople) {
     let plan=savedPlan;
     signal.throwIfAborted();
     if(!plan){
-        plan=await extractPlan(units,promptActors,books,{...cfg,mode:'original',requireAll:true,meeting:true},(system,input)=>{
+        plan=await extractPlan(units,promptActors,books,{...cfg,mode:'original',requireAll:true,meeting:true,debugScope:runtime.debugScope},(system,input,op)=>{
             runtime.onExtract?.(candidates.filter(c=>c.profile || c.bound || books.some(b=>b.speaker===c.name && b.speakerId===c.speakerId)).length,candidates.length);
-            return readingModel(cfg,runtime.secret,system,input,signal);
+            return readingModel(cfg,runtime.secret,system,input,signal,op);
         });
         signal.throwIfAborted();
         if(cacheKey)await runtime.library.saveRecord(cacheKey,plan);
@@ -628,13 +631,13 @@ function audioQueue(runtime) {
         hashes.set(index,hash);
         const previous=await library.clip(hash);
         signal.throwIfAborted();
-        if(previous){diagnosticEvent('cache','hit');return previous;}
+        if(previous){diagnosticEvent('cache','hit');rawDebugCache(runtime.debugScope,[segment]);return previous;}
         const same=runtime.pendingClips?.get(hash);
         if(same)return same;
         async function render(){
             const token=await key;
             signal.throwIfAborted();
-            const clip=await renderSpeech(segment,profile,settings,cfg,token,signal);
+            const clip=await renderSpeech(segment,profile,settings,cfg,token,signal,runtime.debugScope);
             signal.throwIfAborted();
             await library.saveClip(hash,clip,cfg);
             return clip;

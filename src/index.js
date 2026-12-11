@@ -1,3 +1,4 @@
+import { beginRawDebug, rawDebugError, rawHttpDebugError } from './raw-debug.js';
 import { createDiagnosticJournal, useDiagnostics, diagnosticEvent, diagnosticError, traceDiagnostic, diagnosticArchive } from './diagnostics.js';
 import { normalizedName, roleVoice, saveRoleVoice, exportProfileSettings, readProfileSettings, applyProfileSettings } from './profile-transfer.js';
 
@@ -219,9 +220,11 @@ function plainSpeechText(text) {
 }
 
 export function synthesize(request, send = globalThis.fetch) {
-    return traceDiagnostic('speech.api',()=>requestSpeech(request,send));
+    const source=request.debugSource;
+    const op=beginRawDebug('tts.api',source?.scope,source?.anchors,source);
+    return traceDiagnostic('speech.api',()=>requestSpeech(request,send,op)).catch(error=>{rawDebugError(op,error);throw error;});
 }
-async function requestSpeech({settings,profile,text,instructions,key,signal,tagEngine=false},send) {
+async function requestSpeech({settings,profile,text,instructions,key,signal,tagEngine=false,debugSource},send,op) {
     if (!text.trim()) throw new Error('请先输入台词。');
     const endpoint = speechEndpoint(settings.endpoint);
     const headers = { 'Content-Type': 'application/json' };
@@ -239,6 +242,8 @@ async function requestSpeech({settings,profile,text,instructions,key,signal,tagE
     if (comfy && profile?.referenceAudio) payload.reference_audio = profile.referenceAudio;
     let response;
     try {
+        op?.add('request',payload,false,[token],[profile?.referenceAudio]);
+        op?.add('lines',[{...debugSource,ttsText:payload.input,instructions:payload.instructions,voice:payload.voice}]);
         response = await send(endpoint, {
             method: 'POST',
             headers,
@@ -253,6 +258,7 @@ async function requestSpeech({settings,profile,text,instructions,key,signal,tagE
         throw new Error('连不上语音服务。请检查服务是否运行，以及浏览器是否允许连接该地址。');
     }
     if (!response.ok) {
+        await rawHttpDebugError(op,response,[token]);
         if (comfy) {
             const detail = await response.json().catch(() => null);
             const message = typeof detail?.error === 'string' ? detail.error.slice(0, 300) :
@@ -273,6 +279,7 @@ async function requestSpeech({settings,profile,text,instructions,key,signal,tagE
     if (!header.startsWith('RIFF') || header.slice(8) !== 'WAVE' || audio.size <= 12) {
         throw new Error('服务没有返回 WAV 音频。请核对语音端点和输出格式。');
     }
+    op?.add('response',{status:response.status,type:audio.type,size:audio.size});
     return new Blob([audio], { type: 'audio/wav' });
 }
 
@@ -281,7 +288,7 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<div data-field="presets" class="aistudio-preset-list"><b>内置音色预设</b>'
     + '<p>点一个声音可查看、试听或修改。旁白用于叙述，默认男声、女声用于标记了声线的路人。修改后各角色卡共用。</p>'
     + '<div class="aistudio-tts-actions">'+voicePresets.map(p=>'<button type="button" class="menu_button" data-preset="'+p.id+'">'+p.name+'</button>').join('')+'</div></div>'
-    + '<details open><summary>试听台词</summary>'
+    + '<details data-manager-view="preview" open><summary>试听台词</summary>'
     + '<div class="aistudio-tts-actions">'
     + '<button type="button" class="menu_button" data-field="latest">取最新回复</button>'
     + '<button type="button" class="menu_button" data-field="parse">拆分框内台词</button></div>'
@@ -295,7 +302,7 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<button type="button" class="menu_button" data-field="stop" disabled>停止</button>'
     + '<a data-field="download" download="aistudio-tts.wav" hidden>下载 WAV</a></div>'
     + '<audio controls data-field="audio" hidden></audio></div></div></details>'
-    + '<details><summary>角色音色</summary>'
+    + '<details data-manager-view="actor"><summary>角色音色</summary>'
     + '<p class="aistudio-reading-hint">角色档案可以先保存，专属音色稍后再设。选中角色，填音色或选参考录音，再点「保存角色音色」。</p>'
     + '<label>编辑角色<select class="text_pole" data-field="edit"></select></label>'
     + '<button type="button" class="menu_button" data-field="deleteProfile" disabled>删除所选角色设定</button>'
@@ -303,7 +310,7 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<button type="button" class="menu_button" data-field="confirmDeleteProfile">确认删除</button> '
     + '<button type="button" class="menu_button" data-field="cancelDeleteProfile">取消</button></div>'
     + '<p role="status" data-field="deleteProfileStatus"></p>'
-    + '<details><summary>导入与导出人物设定</summary>'
+    + '<details data-manager-view="transfer"><summary>导入与导出人物设定</summary>'
     + '<p>请保留完整 ZIP 备份。打开可查看人物设定 JSON，并在 audio 文件夹试听已保存的参考录音。人物设定和参考录音随角色保存。</p>'
     + '<div class="aistudio-tts-actions"><button type="button" class="menu_button" data-field="exportProfile">导出选中人物</button>'
     + '<button type="button" class="menu_button" data-field="exportProfiles">导出当前卡全部人物</button></div>'
@@ -324,7 +331,7 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<label>音色试听台词<input class="text_pole" data-field="sampleText" value="雨停了。我们走吧，看看前面有什么。"></label>'
     + '<button type="button" class="menu_button" data-field="samplePlay">试听当前音色</button>'
     + '<div data-field="samplePlayback"></div></details>'
-    + '<details><summary>连接与默认声音</summary>'
+    + '<details data-manager-view="speech"><summary>连接与默认声音</summary>'
     + '<p>这里连接实际生成声音的 TTS 服务。默认音色用于未知声线，或你允许回退的角色。</p>'
     + '<button type="button" class="menu_button" data-field="useComfy">使用本机 ComfyUI · VoxCPM2（三套内置工作流）</button>'
     + '<p data-field="comfyHelp">一次配置朗读、声音设计和整轮多人。默认连接本机 8188。请先启动带兼容 VoxCPM2 节点与模型的 ComfyUI，然后选旁白试听。路人预设可另外绑定参考音。</p>'
@@ -342,7 +349,7 @@ const markup = '<summary>Tavern Audio Speaker</summary>'
     + '<p class="aistudio-reading-hint">只对这条语音连接生效。用通用音色朗读时，角色描述作为演绎指令发送。改完点「保存连接和默认声音」。</p></div>'
     + '<label>代理密钥<input class="text_pole" type="password" data-field="key" autocomplete="off"></label>'
     + '<button type="button" class="menu_button" data-field="saveConnection">保存连接和默认声音</button></details>'
-    + '<details><summary>问题反馈与诊断</summary><p>遇到问题后，点一下导出最近 300 条插件事件。包内有请求阶段、耗时、错误类别和配置摘要。密钥、服务地址、正文、人物资料和录音均排除在外。下载后可自行查看、分享。</p>'
+    + '<details data-manager-view="diagnostics"><summary>问题反馈与诊断</summary><p>遇到问题后，点一下导出最近 300 条插件事件。包内有请求阶段、耗时、错误类别和配置摘要。密钥、服务地址、正文、人物资料和录音均排除在外。下载后可自行查看、分享。</p>'
     + '<button type="button" class="menu_button" data-field="dump">导出诊断 ZIP</button> <a data-field="dumpLink" hidden>保存诊断包</a><p role="status" data-field="dumpStatus"></p></details>'
     + '<p role="status" data-field="status"></p></div>';
 
@@ -437,6 +444,7 @@ function mount(container, getContext, startStory, version) {
     }
 
     const initial = settings();
+    const manager=mountSettingsNavigation(panel,ui,initial);
     ui.transportRow.hidden=!story;
     ui.useComfy.hidden=ui.comfyHelp.hidden=!story;
     ui.useFish.hidden=!story;
@@ -525,7 +533,7 @@ function mount(container, getContext, startStory, version) {
     for(const shortcut of ui.presets.querySelectorAll('[data-preset]')){
         shortcut.onclick=()=>{
             const option='preset:'+shortcut.dataset.preset;
-            ui.edit.closest('details').open=true;
+            manager.editActor();
             if(ui.edit.value!==option){ui.edit.value=option;ui.edit.onchange();}
             ui.edit.focus();
         };
@@ -855,6 +863,7 @@ function mount(container, getContext, startStory, version) {
     return () => {
         if(dumpUrl)URL.revokeObjectURL(dumpUrl);
         if(profileDownloadUrl)URL.revokeObjectURL(profileDownloadUrl);
+        manager.close();
         useDiagnostics(undefined);journal.close();
         story?.dispose();
         stopPreview();

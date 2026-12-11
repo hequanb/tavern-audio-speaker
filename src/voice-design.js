@@ -120,6 +120,7 @@ function attachVoiceDesign(panel, {settings, config, getContext, key, saveEdited
         + '<div class="aistudio-tts-actions"><button type="button" class="menu_button" data-design="generate">生成并试听</button>'
         + '<button type="button" class="menu_button" data-design="save" disabled>用这段作为角色参考音</button></div>'
         + '<audio data-design="audio" controls hidden></audio><p data-design="status" role="status"></p>';
+    section.dataset.managerView='design';
     field('samplePlayback').after(section);
     const ui = Object.fromEntries([...section.querySelectorAll('[data-design]')].map(el=>[el.dataset.design,el]));
     ui.description.parentElement.after(daily.parentElement);

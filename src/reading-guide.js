@@ -1,7 +1,8 @@
-function readerGroup(parent, title, open=false) {
+function readerGroup(parent, title, open=false, managerView) {
     const box=parent.ownerDocument.createElement('details');
     const summary=parent.ownerDocument.createElement('summary');
     summary.textContent=title;
+    if(managerView)box.dataset.managerView=managerView;
     box.append(summary);box.open=open;parent.append(box);
     return box;
 }

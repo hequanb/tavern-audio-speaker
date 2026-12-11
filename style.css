@@ -49,3 +49,25 @@
 [data-extension-id="aistudio-tts-base"] [role="status"]:empty {
     display: none;
 }
+
+[data-extension-id="aistudio-tts-base"] .tas-manager-nav{position:sticky;top:0;z-index:2;display:grid;gap:.42rem;background:var(--SmartThemeBlurTintColor,Canvas);backdrop-filter:blur(14px);border-bottom:1px solid currentColor;padding:.35rem 0}
+[data-extension-id="aistudio-tts-base"] .tas-manager-nav nav{display:flex;gap:.25rem;flex-wrap:wrap}
+[data-extension-id="aistudio-tts-base"] .tas-manager-nav nav button{flex:1 1 auto;width:auto;margin:0;min-height:2.15rem;line-height:1.2;white-space:nowrap}
+[data-extension-id="aistudio-tts-base"] .tas-manager-nav [aria-pressed=true]{font-weight:bold;box-shadow:inset 0 -3px currentColor}
+[data-extension-id="aistudio-tts-base"] .tas-manager-nav label{display:flex;gap:.6rem;align-items:center;margin:0;white-space:nowrap}
+[data-extension-id="aistudio-tts-base"] .tas-manager-nav select{min-width:0;width:auto;flex:1}
+[data-extension-id="aistudio-tts-base"] .tas-manager-pane{min-width:0;overflow-wrap:anywhere}
+[data-extension-id="aistudio-tts-base"] .tas-manager-pane > details{margin:0;padding:0;border:0}
+[data-extension-id="aistudio-tts-base"] .tas-manager-pane > fieldset{min-width:0;margin:0;padding:0;border:0}
+[data-extension-id="aistudio-tts-base"] .tas-manager-pane pre{white-space:pre-wrap;overflow-wrap:anywhere}
+[data-extension-id="aistudio-tts-base"] .tas-reader-save{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+[data-extension-id="aistudio-tts-base"] .tas-workflow-hidden{display:none}
+[data-extension-id="aistudio-tts-base"] [data-manager-view="workflow"][hidden] + .tas-workflow-hidden{display:block}
+[data-extension-id="aistudio-tts-base"] input[type=checkbox]{width:auto}
+[data-extension-id="aistudio-tts-base"] .tas-manager-nav [hidden],[data-extension-id="aistudio-tts-base"] .tas-manager-pane[hidden],[data-extension-id="aistudio-tts-base"] .tas-reader-save[hidden]{display:none}
+
+.tas-sentence-debug{margin:.25em 0 .65em;padding-inline-start:.65em;border-inline-start:2px solid currentColor;overflow-wrap:anywhere}
+.tas-sentence-debug summary{cursor:pointer;font-size:.85em}
+.tas-sentence-debug pre,.tas-debug-values dd{white-space:pre-wrap;overflow-wrap:anywhere}
+.tas-debug-values{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.25em .75em;text-align:start}
+.tas-debug-values dd{margin:0}

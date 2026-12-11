@@ -1,3 +1,4 @@
+import { beginRawDebug, rawDebugError, rawHttpDebugError, rawDebugCache } from './raw-debug.js';
 // A workflow owns its node names. Only the chosen scalar input values change.
 const workflowInputs = {
     text:['台词',['text','input','target_text','tts_text']],
@@ -308,14 +309,21 @@ function callComfyWorkflow(flow,args) {
     const stage=args.design?'comfy.design':args.round?'comfy.round':args.batch?'comfy.batch':'comfy.speech';
     return traceDiagnostic(stage,()=>runComfyWorkflow(flow,args),{items:args.batch?.length || args.round?.lines?.length || 1});
 }
-async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fishScript,key,signal,round,batch,design=false}) {
+async function runComfyWorkflow(flow,args){
+    const sources=args.batch?.map(i=>i.debugSource).filter(Boolean) || (args.debugSource?[args.debugSource]:[]);
+    const op=beginRawDebug(args.design?'tts.comfy.design':args.round?'tts.comfy.round':args.batch?'tts.comfy.batch':'tts.comfy',
+        args.debugScope||sources[0]?.scope,args.round?.lines.map(l=>l.anchor)||sources.flatMap(s=>s.anchors),
+        args.round?.lines || sources);
+    try{return await submitReadingWorkflow(flow,args,op);}catch(error){rawDebugError(op,error);throw error;}
+}
+async function submitReadingWorkflow(flow,{settings,profile={},text,tone,language,fishScript,key,signal,round,batch,design=false,debugSource},op) {
     if(!flow)throw new Error('请在「ComfyUI 工作流」中导入并保存对应的工作流。');
     const base=comfyServer(settings.endpoint), headers=extractionAuth(key);
     const timeout=AbortSignal.timeout(Math.min(2147483647,(round && ttsEngine(settings,{roundWorkflow:flow})==='fish'?600000:180000)*(batch?.length||1)));
     const stop=signal?AbortSignal.any([signal,timeout]):timeout;
     async function call(path,options={}){
         const r=await fetch(base+path,{...options,credentials:'omit',redirect:'error',signal:stop,headers:{...headers,...options.headers}});
-        if(!r.ok){const error=await r.json().catch(()=>null) || {};
+        if(!r.ok){await rawHttpDebugError(op,r,[key]);const error=await r.json().catch(()=>null) || {};
             const nodes=Object.entries(error.node_errors || {});
             const detail=nodes.map(([id,n])=>'#'+id+' '+(n.errors?.[0]?.message || n.class_type)).join('，');
             const failure=new Error('ComfyUI HTTP '+r.status+' '+(detail||error.error?.message||'请检查地址、所需节点和模型。'));
@@ -344,7 +352,8 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
         const path=[file.subfolder,file.name].filter(Boolean).join('/');
         uploaded.set(profile.referenceAudio,path);return path;
     }
-    async function makeGraph({profile,text,tone,language,fishScript},round){
+    const debugLines=[];
+    async function makeGraph({profile,text,tone,language,fishScript,debugSource},round){
         const nodes=Object.values(reachableWorkflow(flow));
         const fishSpeech=nodes.some(n=>['FishS2TTS','FishS2VoiceCloneTTS'].includes(n.class_type));
         const fishRound=round && nodes.some(n=>n.class_type==='FishS2MultiSpeakerTTS');
@@ -414,6 +423,26 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
             });
             if(node.inputs.script===values.script)spaceVoxMeetingTurns(graph,id,round.lines);
         }
+        if(op){
+            if(round){
+                const wireLines=Object.values(graph).flatMap(node=>{
+                    const input=node.inputs;
+                    const script=input.script || (node.class_type==='FishS2MultiSpeakerTTS' && input.text);
+                    return typeof script==='string'?script.split('\n').map(line=>({line,input})):[];});
+                const known=wireLines.length===round.lines.length;
+                round.lines.forEach((line,i)=>debugLines.push({anchor:line.anchor,speaker:line.speaker,tone:line.tone,language:line.language,
+                    sourceText:round.originalTexts?.[i],ttsText:known?wireLines[i].line:undefined,
+                    instructions:known && !fishRound ? wireLines[i].input['control_'+line.slot] ?? wireLines[i].input.speaker_controls?.split('\n').find(s=>s.startsWith('[spk'+line.slot+']'))?.replace(/^\[spk\d+\]/,'') : undefined,
+                    voice:cast[line.slot-1]?.profile.voice,reference:cast[line.slot-1]?.file}));
+            }else{
+                const fields={};
+                for(const field of workflowFields(reachableWorkflow(flow))){
+                    for(const [token,label] of [['text','ttsText'],['tone','instructions'],['voice','voice'],['reference','reference'],['language','language']])
+                        if(field.path===flow.bindings[token] || String(field.value).includes('{{'+token+'}}'))fields[label]=graph[field.id]?.inputs[field.key];
+                }
+                debugLines.push({...debugSource,...fields});
+            }
+        }
         return graph;
     }
     let graph,outputs;
@@ -422,13 +451,17 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
         for(const item of batch)graphs.push(await makeGraph(item));
         ({graph,outputs}=combineSpeechGraphs(graphs,flow.output));
     }else{
-        graph=await makeGraph({profile,text,tone,language,fishScript},round);
+        graph=await makeGraph({profile,text,tone,language,fishScript,debugSource},round);
         outputs=[flow.output];
     }
     let job,done=false;
     try{
+        const payload={prompt:graph,client_id:crypto.randomUUID()};
+        op?.add('request',payload,false,[key]);
+        op?.add('lines',debugLines,false,[key]);
         const accepted=await traceDiagnostic('comfy.submit',async()=>(await call('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({prompt:graph,client_id:crypto.randomUUID()})})).json());
+            body:JSON.stringify(payload)})).json());
+        op?.add('accepted',accepted,false,[key]);
         job=accepted.prompt_id;
         if(typeof job!=='string'||!job)throw new Error('ComfyUI 没有返回任务编号。');
         const item=await traceDiagnostic('comfy.history',async()=>{
@@ -439,6 +472,7 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
             }
         });
         done=true;
+        op?.add('history',{status:item.status,outputs:item.outputs},item.status?.status_str==='error',[key]);
         async function audioFile(id){
             if(item.status?.status_str==='error' && (!batch || !item.outputs?.[id])){
                 const failure=new Error('ComfyUI 合成失败，请检查任务 '+job+' 的节点错误。');
@@ -454,7 +488,7 @@ async function runComfyWorkflow(flow,{settings,profile={},text,tone,language,fis
             if(!blob.size)throw new Error('ComfyUI 返回了空音频。');
             return blob.slice(0,blob.size,voiceAudioTypes[file.filename.split('.').pop().toLowerCase()]);
         }
-        const readOutput=id=>traceDiagnostic('comfy.output',()=>audioFile(id));
+        const readOutput=id=>traceDiagnostic('comfy.output',()=>audioFile(id)).catch(error=>{rawDebugError(op,error);throw error;});
         if(!batch)return await readOutput(outputs[0]);
         return await Promise.allSettled(outputs.map(readOutput));
     }finally{
@@ -467,7 +501,7 @@ async function wholeMeetingClip(plan,runtime){
     const {cfg,settings,library,signal}=runtime;
     const roundConfig={...cfg,forWholeRound:true};
     roundConfig.voxPerformance=usesVoxCPM(settings,roundConfig);
-    const cast=[],lines=[],roles=new Map(),speakers=[];
+    const cast=[],lines=[],roles=new Map(),speakers=[],originalTexts=[];
     for(const row of plan.segments.flatMap(speechSynthesisRows)){
         const preset=speakerPreset(row.speaker);
         let id;
@@ -483,6 +517,7 @@ async function wholeMeetingClip(plan,runtime){
         speakers.push(row.turnSpeaker ?? id);
         const slot=roles.get(id),profile=cast[slot-1].profile;
         const marked=plainSpeechText(row.tts?.text);
+        originalTexts.push(row.text);
         lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:marked || plainSpeechText(row.text),anchor:row.anchor,
             fishScript:marked,
             control:speechDirection(row,profile,settings,roundConfig,row.language || profile.language)});
@@ -493,7 +528,7 @@ async function wholeMeetingClip(plan,runtime){
     const paced=lines.map((line,i)=>({...line,pauseBeforeMs:i>0 && speakers[i]!==speakers[i-1]?pauseMs:0}));
     const hash=paced.some(l=>l.pauseBeforeMs)?await readingHash([originalHash,paced.map(l=>l.pauseBeforeMs)]):originalHash;
     const cached=await library.clip(hash);
-    signal.throwIfAborted();if(cached){diagnosticEvent('cache','hit',{mode:'whole'});return cached;}
-    const clip=await callComfyWorkflow(cfg.roundWorkflow,{settings,key:await runtime.key,signal,round:{lines:paced,cast}});
+    signal.throwIfAborted();if(cached){diagnosticEvent('cache','hit',{mode:'whole'});rawDebugCache(runtime.debugScope,lines);return cached;}
+    const clip=await callComfyWorkflow(cfg.roundWorkflow,{settings,key:await runtime.key,signal,debugScope:runtime.debugScope,round:{lines:paced,cast,originalTexts}});
     signal.throwIfAborted();await library.saveClip(hash,clip,cfg);return clip;
 }

@@ -34,6 +34,7 @@ function installedVoxWorkflow(flow,variants) {
 
 function attachWorkflowEditor(panel,getContext,onChange,workflows) {
     const doc=panel.ownerDocument, block=doc.createElement('details');
+    block.setAttribute('data-manager-view','workflow');
     block.innerHTML='<summary>ComfyUI 工作流</summary><p>工作流按当前连接保存。自定义工作流可以在对应栏目导入 ComfyUI 的 API 格式 JSON。</p>';
     panel.querySelector('[data-field="saveConnection"]').after(block);
     const install=doc.createElement('button'),installStatus=doc.createElement('p');
@@ -75,9 +76,14 @@ function attachWorkflowEditor(panel,getContext,onChange,workflows) {
             diagnosticEvent('preset','ok');installStatus.textContent=message;
         }catch(error){diagnosticError('preset',error);installStatus.textContent=error.message;}
     };
-    const editors=[];
+    const editors=[],sections=new Map();
+    const workflowChoice=doc.createElement('select'), workflowLabel=doc.createElement('label');
+    workflowLabel.textContent='编辑哪套工作流';workflowChoice.className='text_pole';
+    workflowLabel.append(workflowChoice);block.append(workflowLabel);
+    workflowChoice.onchange=()=>{for(const [key,section] of sections)section.hidden=key!==workflowChoice.value;};
     for(const [slot,title] of [['speechWorkflow','朗读'],['designWorkflow','设计样音'],['roundWorkflow','整轮多人']]){
         const section=doc.createElement('fieldset'), legend=doc.createElement('legend');legend.textContent=title+'工作流';section.append(legend);block.append(section);
+        workflowChoice.add(new Option(title,slot));sections.set(slot,section);section.hidden=slot!=='speechWorkflow';
         const label=doc.createElement('label');label.textContent='导入'+title+'工作流 JSON';
         const input=doc.createElement('input');input.type='file';input.accept='.json,application/json';label.append(input);section.append(label);
         const mapping=doc.createElement('div'), status=doc.createElement('p');status.setAttribute('role','status');section.append(mapping,status);

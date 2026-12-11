@@ -1,3 +1,4 @@
+import { rawDebugIncident } from './raw-debug.js';
 import { createStoredZip } from './stored-zip.js';
 
 // Only fixed labels and numeric counters cross the diagnostic boundary.
@@ -103,6 +104,7 @@ let activeDiagnostics;
 export function useDiagnostics(journal) {activeDiagnostics=journal;}
 export function diagnosticEvent(stage,state,details) {return activeDiagnostics?.log(stage,state,details);}
 export function diagnosticError(stage,error) {
+    rawDebugIncident(stage,error);
     const fields=diagnosticFailure(error);
     diagnosticEvent(stage,fields.reason==='abort'?'cancel':'error',fields);
 }
@@ -116,6 +118,7 @@ export async function traceDiagnostic(stage,action,details) {
         journal.log(stage,failed?'partial':'ok',{op,ms:Math.round(performance.now()-start),...(failed && {items:failed})});
         return result;
     } catch (error) {
+        if(['play','meeting.play','meeting.prepare','models'].includes(stage))rawDebugIncident(stage,error);
         const fields=diagnosticFailure(error);
         journal.log(stage,fields.reason==='abort'?'cancel':'error',{op,ms:Math.round(performance.now()-start),...fields});
         throw error;

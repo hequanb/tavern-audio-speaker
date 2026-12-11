@@ -1,3 +1,4 @@
+import { beginRawDebug, rawDebugError } from './raw-debug.js';
 // The rendered paragraphs supply geometry. Match them against the public message
 // so a stale floor after a swipe cannot send the previous version to the model.
 function mountStory({panel, settings, getContext, key, stopPreview, refreshProfiles, saveEditedProfile, say}, meetingRule, workflows, licenseComment) {
@@ -174,9 +175,14 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             description,dailyTone,...(cfg.engine==='fish' && {fishTags,sampleText}),language:character.language,books:books.map(({name,text})=>({name,text}))};
         onInputs(inputs);
         if(previewOnly)return;
-        const raw=await readingModel(cfg,configPanel.secret,voiceDraftSystem(cfg),JSON.stringify(inputs),signal);
-        signal.throwIfAborted();
-        const g=parseVoiceDraft(raw,inputs,cfg.engine);
+        const op=beginRawDebug('llm.design',null,[],{speaker:name});
+        let g;
+        try{
+            const raw=await readingModel(cfg,configPanel.secret,voiceDraftSystem(cfg),JSON.stringify(inputs),signal,op);
+            op?.add('content',raw);
+            signal.throwIfAborted();
+            g=parseVoiceDraft(raw,inputs,cfg.engine);op?.add('parsed',g);
+        }catch(error){rawDebugError(op,error);throw error;}
         const source=basis || [character.roleNotes,profile.speechStyle,profile.personality,profile.background || profile.identity,books[0]?.text].filter(Boolean).join('；').slice(0,800);
         return {...g,basis:source};
     }
@@ -220,6 +226,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         try {source=sourceOf(c);} catch(e){diagnosticError('story',e);stop();c.status.textContent=e.message;return;}
         diagnosticEvent('story','start',{items:source.pieces.length,mode:archived?'stored':follow?'follow':'all'});
         const cfg=configPanel.config(),selected=settings();
+        if(follow || anchor>0)cfg.continuousNarration='off';
         const match=!archived && ahead && ahead.source.floor===source.floor && ahead.source.raw===source.raw &&
             JSON.stringify(ahead.source.identity)===JSON.stringify(source.identity) && ahead.options===JSON.stringify([cfg,selected]) &&
             ahead.source.pieces.length===source.pieces.length && ahead.source.pieces.every((p,i)=>p.text===source.pieces[i].text && p.name===source.pieces[i].name);
@@ -290,7 +297,8 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
                 if(i===group.chunks.length){
                     s.played.add(position);
                     if(s.follow){s.control.status.textContent='等下一段到达阅读线。';return;}
-                    if(++position===s.source.pieces.length){
+                    position=(row.narrationSpan?.[1] ?? position)+1;
+                    if(position===s.source.pieces.length){
                         void s.reader.archiveResult.then(result=>{
                             if(!valid())return;
                             const status={
@@ -307,7 +315,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
                 }
                 next().catch(fail);
             };
-            s.control.status.textContent='正在读第 '+(position+1)+' 段 · '+(row.speaker||'旁白');
+            s.control.status.textContent=row.narrationSpan ? '正在连读第 '+(row.narrationSpan[0]+1)+'–'+(row.narrationSpan[1]+1)+' 段 · 旁白' : '正在读第 '+(position+1)+' 段 · '+(row.speaker||'旁白');
             try{await traceDiagnostic('play',()=>audio.play());}catch(e){if(!valid())return;if(e.name!=='NotAllowedError')throw e;s.control.resume.hidden=false;s.control.status.textContent='音频已准备好，点「播放」继续。';}
         }
         function fail(e){
@@ -358,7 +366,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         function detach(switching=false){
             if(!control)return;
             if(active?.control===control)stop('',switching);
-            controls.delete(control.root);control=null;
+            clearBadges(control);controls.delete(control.root);control=null;
         }
         function display(){
             detach(true);scroll.replaceChildren();scroll.scrollTop=0;
@@ -440,17 +448,40 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         pendingStory={chat:turn.chat,floor:turn.floor,raw:msg.mes,swipe:msg.swipe_id||0,pieces};
         startPendingStory();
     }
+    function clearBadges(c){
+        for(const badge of c.debugBadges||[])badge.remove();
+        delete c.debugBadges;delete c.debugRaw;
+    }
+    function syncBadges(c,msg){
+        if(!readRawDebugEnabled()||!msg?.mes){if(c.debugBadges)clearBadges(c);return;}
+        if(c.debugRaw===msg.mes&&c.debugSwipe===msg.swipe_id&&c.debugBody===c.root.querySelector('.mes_text')&&
+            c.debugBadges?.length && c.debugBadges.every(el=>el.isConnected))return;
+        clearBadges(c);
+        if(c.snapshot&&(c.raw!==msg.mes||c.swipe!==(msg.swipe_id||0)))return;
+        const pieces=c.snapshot||storyPieces(c.root,msg.mes);
+        const rows=pieces.map(p=>p.text);
+        c.debugRaw=msg.mes;c.debugSwipe=msg.swipe_id;c.debugBody=c.root.querySelector('.mes_text');c.debugBadges=[];
+        pieces.forEach((p,anchor)=>{
+            if(!p.element?.isConnected)return;
+            const badge=page.createElement('details'),summary=page.createElement('summary'),body=page.createElement('div');
+            badge.className='tas-sentence-debug';summary.textContent='配音详情';badge.append(summary,body);
+            badge.ontoggle=()=>{if(!badge.open){body.replaceChildren();return;}
+                mountSentenceInspection(body,detail=>lookupDebug({type:storyReadingEvent,phase:'debug',floor:c.floor,anchor,rows,detail}));};
+            p.element.after(badge);c.debugBadges.push(badge);
+        });
+    }
     function sync(){
         frame=0;
         if(active && (!current(active) || active.control.root.querySelector('.edit_textarea')))stop('楼层发生变化，已停止。');
         if(ahead && (chatId()!==ahead.source.identity[0] || latestMessage(ahead.source.floor)?.mes!==ahead.source.raw ||
             (latestMessage(ahead.source.floor)?.swipe_id||0)!==ahead.source.swipe))dropAhead();
         if(active)prepareNext(active);
-        for(const [root,c] of controls)if(!root.isConnected || !c.bar.isConnected){controls.delete(root);c.bar.remove();}
+        for(const [root,c] of controls)if(!root.isConnected || !c.bar.isConnected){controls.delete(root);clearBadges(c);c.bar.remove();}
         for(const node of page.querySelectorAll(replySelector)){
             const floor=Number(node.getAttribute('mesid'));
             if(!controls.has(node) && latestMessage(floor)?.is_user===false && node.querySelector('.mes_text'))addControl(node,floor);
         }
+        for(const c of controls.values())syncBadges(c,latestMessage(c.floor));
         queueFinishedStory();
     }
     function schedule(){if(!frame)frame=view.requestAnimationFrame(sync);}
@@ -489,6 +520,18 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
     const events=ctx.eventTypes || ctx.event_types || {};
     const meetingAudio=panel.ownerDocument.createElement('audio');
     const room=panel.ownerDocument.defaultView;
+    const lookupDebug=makeReadingDebugLookup({chatId,latestMessage,meetingProgressKey});
+    let debugPopup;
+    const detachDebug=attachReadingDebugBridge(room,ctx.eventSource,lookupDebug,data=>{
+        if(!ctx.Popup)return;
+        debugPopup?.complete(null);
+        const host=page.createElement('section'), popup=new ctx.Popup(host,ctx.POPUP_TYPE?.DISPLAY||4,'',{wide:true,leftAlign:true});
+        debugPopup=popup;
+        void popup.show().finally(()=>{if(debugPopup===popup)debugPopup=undefined;});
+        mountSentenceInspection(host,detail=>lookupDebug({...data,detail}));
+    });
+    function debugChanged(){if(!readRawDebugEnabled())debugPopup?.complete(null);schedule();}
+    page.addEventListener('tas-raw-debug-change',debugChanged);
     const disposeStoryReading=attachStoryReadingBridge({panel,eventSource:ctx.eventSource,latestMessage,
         line:()=>configPanel.config().line,active:()=>active,start,stop,playAnchor,audio});
     const liveModes=()=>configPanel.config().extractor==='off' ? ['provided'] : ['provided','extract'];
@@ -603,10 +646,11 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         dispose(){clearGeneration();stop();design.dispose();readerPopup?.complete(null);observer.disconnect();view.cancelAnimationFrame(frame);
             autoBar?.remove();
             room.removeEventListener('message',hostMeeting);
+            detachDebug();debugPopup?.complete(null);page.removeEventListener('tas-raw-debug-change',debugChanged);
             disposeStoryReading();
             subscriptions.forEach(([type,fn])=>ctx.eventSource.removeListener(type,fn));
             for(const type of gestures)page.removeEventListener(type,gesture,true);
             page.removeEventListener('scroll',onScroll,true);
-            for(const c of controls.values())c.bar.remove();controls.clear();configPanel.dispose();style.remove();}
+            for(const c of controls.values()){clearBadges(c);c.bar.remove();}controls.clear();configPanel.dispose();style.remove();}
     };
 }

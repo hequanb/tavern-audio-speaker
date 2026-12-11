@@ -1,3 +1,4 @@
+import { beginRawDebug, rawDebugError } from './raw-debug.js';
 export function publishedStory(raw) {
     const content = /<content(?:\s[^>]*)?>([\s\S]*?)(?:<\/content\s*>|$)/iu.exec(raw)?.[1] ?? raw;
     // Only narration and inline typography belong in a reading request. Non-prose
@@ -526,7 +527,15 @@ export async function extractPlan(sourceUnits, candidates, books, settings, runM
     const input = JSON.stringify({ candidates:promptActors, worldbook:books,...(promptDefaults && {defaultVoices:promptDefaults}), paragraphs: units.map((u,id) => ({ id, text:u.text, speaker:u.name,...(u.speakerId && {speakerId:u.speakerId}), quoted:u.dialogue,
         ...(u.previous && {previous:u.previous}),...(u.people && {people:u.people}) })) });
     const maintain=settings.meeting && settings.autoGuide==='on';
-    const raw = await runModel(extractionSystem(settings,promptActors.some(actor=>actor.language)), input);
+    const op=beginRawDebug(settings.meeting?'llm.meeting':'llm.story',settings.debugScope,units.map(u=>u.anchor));
+    try{
+        const raw=await runModel(extractionSystem(settings,promptActors.some(actor=>actor.language)),input,op);
+        return parsedReadingPlan(raw,units,settings,candidates,maintain,books,storySpeaker,op);
+    }catch(error){rawDebugError(op,error);throw error;}
+}
+
+function parsedReadingPlan(raw,units,settings,candidates,maintain,books,storySpeaker,op){
+    op?.add('content',raw);
     let json=String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,'');
     if(/^\[(?:\s|\\[nrt])*\{(?:\s|\\[nrt])*\\"/u.test(json)){
         // Some responses escape the whole array as a JSON string and omit the outer quotes.
@@ -543,9 +552,12 @@ export async function extractPlan(sourceUnits, candidates, books, settings, runM
         }
         if(answer===undefined)answer=parseConsecutiveExtractionArrays(repaired);
         if(answer===undefined)throw error;
+        op?.add('JSON repair',{name:error.name,message:error.message});
     }
     if (!Array.isArray(answer)) throw new Error('提取模型没有返回段落数组。');
     if (settings.requireAll && answer.length!==units.length) throw new Error('提取模型返回的段落数与本轮原文不一致。');
-    return finishPlan(units, answer, settings.mode, candidates,settings.meeting,maintain?books:null,
-        storySpeaker);
+    const plan=finishPlan(units,answer,settings.mode,candidates,settings.meeting,maintain?books:null,storySpeaker);
+    op?.add('parsed',plan);
+    op?.add('lines',plan.map(r=>({anchor:r.anchor,sourceText:r.text,speaker:r.speaker,tone:r.tone,language:r.language})));
+    return plan;
 }

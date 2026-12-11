@@ -1,3 +1,5 @@
+import { rawDebugCache } from './raw-debug.js';
+import { storyLayoutDebugScope } from './sentence-debug.js';
 const storyExtraKey='tavernAudioSpeaker';
 const storyIdPattern=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 
@@ -190,8 +192,8 @@ async function loadReadingPlan(source,runtime,signal) {
             else {
                 const batchUnits=batch.flatMap(({p,units})=>units.map(u=>({...u,previous:p.previous,people:p.planPeople.map(c=>c.name)})));
                 const people=[...new Set(batch.flatMap(({p})=>p.planPeople))].map(({archive,...actor})=>actor);
-                rows=await extractPlan(batchUnits,people,[...new Set(batch.flatMap(({p})=>p.books))],{...cfg,storyBatch:true,requireAll:true},
-                    (system,input)=>readingModel(cfg,secret,system,input,signal));
+                rows=await extractPlan(batchUnits,people,[...new Set(batch.flatMap(({p})=>p.books))],{...cfg,storyBatch:true,requireAll:true,debugScope:runtime.debugScope},
+                    (system,input,op)=>readingModel(cfg,secret,system,input,signal,op));
             }
             signal.throwIfAborted();
             await Promise.all(batch.map(async({p,last})=>{
@@ -235,6 +237,37 @@ async function storySpeechChunks(rows,cfg,queue,library) {
     return merged;
 }
 
+
+function contiguousStoryNarration(pages,slots,limit){
+    const groups=[];
+    for(const p of pages){
+        const chunks=slots[p.anchor].chunks;
+        const row=chunks.length===1 ? chunks[0] : null;
+        const pure=row && !row.dialogue && !row.speakerId && (!row.speaker || row.speaker==='旁白');
+        const spoken=pure ? row.tts?.text || row.text : '';
+        const length=Array.from(spoken).length;
+        const previous=groups.at(-1);
+        if(pure && previous?.pure && previous.pages.at(-1).anchor+1===p.anchor &&
+            previous.row.language===row.language && previous.length+1+length<=limit){
+            previous.pages.push(p);
+            previous.length+=1+length;
+        }else groups.push({pages:[p],row,pure,length});
+    }
+    return groups;
+}
+
+function mergeStoryNarration(groups,slots){
+    for(const {pages:members,row} of groups){
+        if(members.length===1)continue;
+        const rows=members.map(p=>slots[p.anchor].chunks[0]);
+        const text=rows.map(r=>r.text).join('\n');
+        const speech=rows.map(r=>r.tts?.text || r.text).join('\n');
+        const merged={...row,text,narrationSpan:[members[0].anchor,members.at(-1).anchor]};
+        if(speech!==text || row.tts?.text)merged.tts={...row.tts,text:speech};
+        slots[members[0].anchor].chunks=[merged];
+    }
+}
+
 // One ComfyUI prompt can return several independent files. Each paragraph still
 // owns its exact audio boundaries, including with custom voices and styles.
 function enqueueStoryAudioBatch(entries,runtime){
@@ -249,7 +282,7 @@ function enqueueStoryAudioBatch(entries,runtime){
             const row=e.slot.chunks[e.index],profile=voiceFor(row,settings,cfg);
             const hash=await e.slot.queue.identify(row,profile);
             e.slot.hashes[e.index]=hash;
-            return {hash,cached:await library.clip(hash),input:speechInput(row,profile,settings,cfg)};
+            return {hash,cached:await library.clip(hash),input:speechInput(row,profile,settings,cfg,runtime.debugScope)};
         }));
         signal.throwIfAborted();
         const owners=[];
@@ -257,7 +290,7 @@ function enqueueStoryAudioBatch(entries,runtime){
             const e=entries[i];
             if(lookup.status==='rejected'){e.reject(lookup.reason);continue;}
             const {hash,cached,input}=lookup.value;
-            if(cached){diagnosticEvent('cache','hit');e.resolve(cached);continue;}
+            if(cached){diagnosticEvent('cache','hit');rawDebugCache(runtime.debugScope,[e.slot.chunks[e.index]]);e.resolve(cached);continue;}
             if(pendingClips.has(hash)){e.resolve(pendingClips.get(hash));continue;}
             pendingClips.set(hash,e.promise);
             owners.push({hash,input,entry:e});
@@ -318,12 +351,36 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
             else staged.set(key,blob);
         }
     } : library;
-    runtime={...runtime,library:audioLibrary,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
+    runtime={...runtime,debugScope:await storyLayoutDebugScope(source),library:audioLibrary,pendingClips:new Map(),runAudio:runtime.runAudio || readingRequestQueue(cfg.concurrency)};
     if(archive)await library.pinStory(archive.key,signal);
-    const archivedRows=archive && await library.readStoryArchive(archive.key,cfg.mode);
-    const [paragraphs,legacy]=await Promise.all([storyParagraphs(source,cfg,runtime.settings.profiles),legacyStoryProgress(source,library)]);
+    let continuous=cfg.continuousNarration==='on';
+    const groupedMode=cfg.mode+'-continuous';
+    let archiveMode=continuous ? groupedMode : cfg.mode;
+    const [paragraphs,legacy,preferredRows]=await Promise.all([storyParagraphs(source,cfg,runtime.settings.profiles),
+        legacyStoryProgress(source,library),archive && library.readStoryArchive(archive.key,archiveMode)]);
     const former=legacy?.identity || source.legacyIdentity;
-    if(former){
+    let archivedRows=preferredRows,layout,narrationRevision;
+    async function groupedKey(anchor){
+        layout??=readingHash(paragraphs.map(p=>p.recordingKey));
+        return 'recording-'+await readingHash(['continuous',await layout,anchor]);
+    }
+    if(archived && paragraphs.length){
+        // Choose one recording layout for this whole replay. Mixing individual
+        // clips and group clips halfway through could repeat a paragraph.
+        const normal=paragraphs[0].recordingKey;
+        const available=async(rows,key)=>Boolean((rows?.[key] || await library.record(key))?.chunks?.length);
+        if(!await available(archivedRows,continuous ? await groupedKey(0) : normal)){
+            const alternateMode=continuous ? cfg.mode : groupedMode;
+            const rows=archive && await library.readStoryArchive(archive.key,alternateMode);
+            if(await available(rows,continuous ? normal : await groupedKey(0))){
+                continuous=!continuous;archiveMode=alternateMode;archivedRows=rows;
+            }
+        }
+    }
+    if(continuous){
+        if(!archived)narrationRevision=await readingHash([cfg.maxChars,paragraphs.map(p=>p.key)]);
+        await Promise.all(paragraphs.map(async p=>{p.recordingKey=await groupedKey(p.anchor);}));
+    }else if(former){
         const old=await storyParagraphs({...source,identity:former},cfg,runtime.settings.profiles);
         paragraphs.forEach((p,i)=>{p.legacy=old[i];});
     }
@@ -339,20 +396,24 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         if(signal.aborted)return;
         slots[anchor].state=state;listener?.(anchor,state);
     }
-    function track(p,slot){
+    function track(p,slot,members=[p]){
         const {queue,chunks}=slot;
-        mark(p.anchor,'合成中');
+        const markMembers=state=>members.forEach(member=>mark(member.anchor,state));
+        markMembers('合成中');
         const hashes={};
         let checkpoint=Promise.resolve();
-        const paragraphRecord=()=>({chunks,hashes:{...hashes},...(cfg.voxPerformance && {voxPerformance:true}),
-            ...(refreshRecording && {planKey:p.key})});
+        function paragraphRecord(member){
+            if(member!==p)return {hashes:{},narrationOwner:p.recordingKey};
+            return {chunks,hashes:{...hashes},...(continuous && {narrationRevision}),
+                ...(cfg.voxPerformance && {voxPerformance:true}),...(refreshRecording && {planKey:p.key})};
+        }
         const jobs=(slot.batchAudio || chunks.map((row,i)=>queue.get(i,row))).map((job,i)=>job.then(async clip=>{
             hashes[i]=slot.hashes?.[i] ?? queue.hash(i);
             if(archive)return clip;
             // Commit each playable clip before handing it to playback. Other clips may be interrupted.
             const write=checkpoint.then(()=>{
                 signal.throwIfAborted();
-                return library.saveRecord(p.recordingKey,paragraphRecord());
+                return Promise.all(members.map(member=>library.saveRecord(member.recordingKey,paragraphRecord(member))));
             });
             checkpoint=write.catch(()=>{});
             await write;
@@ -363,19 +424,19 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         const saved=Promise.all(jobs).then(async()=>{
             signal.throwIfAborted();
             if(archive){
-                records[p.recordingKey]=paragraphRecord();
+                for(const member of members)records[member.recordingKey]=paragraphRecord(member);
                 archiveChanged=true;
-                mark(p.anchor,'已生成');
+                markMembers('已生成');
                 return;
             }
             if(cfg.maxMiB){
                 const retained=await library.record(p.recordingKey);
-                if(Object.keys(retained?.hashes||{}).length!==chunks.length){mark(p.anchor,'录音待补齐');return;}
+                if(Object.keys(retained?.hashes||{}).length!==chunks.length){markMembers('录音待补齐');return;}
             }else chunks.forEach((_,i)=>release(i));
-            mark(p.anchor,'已存录音');
+            markMembers('已存录音');
         });
-        slot.saved=saved;
-        saved.catch(()=>mark(p.anchor,'合成未完成'));
+        for(const member of members)slots[member.anchor].saved=saved;
+        saved.catch(()=>markMembers('合成未完成'));
         return {chunks,async get(i){
             const clip=jobs[i] ? await jobs[i] : (hashes[i] && await audioLibrary.clip(hashes[i])) || await queue.get(i,chunks[i]);
             if(i===chunks.length-1)await saved;
@@ -401,7 +462,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 else await library.saveRecord(p.recordingKey,record);
             }
         }
-        if(!record && legacyRecording){
+        if(!continuous && !record && legacyRecording){
             oldRecording??=legacyRecording();
             const legacy=await oldRecording;
             if(legacy?.chunks){
@@ -418,7 +479,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         mark(p.anchor,record.chunks.every((_,i)=>record.hashes[i])?'已存录音':'录音待补齐');
         return {chunks,async get(i){
             const clip=record.hashes[i] && await library.clip(record.hashes[i]);
-            if(clip)return clip;
+            if(clip){rawDebugCache(runtime.debugScope,[chunks[i]]);return clip;}
             if(!repair)throw new Error('这段录音已被清理，可点「朗读本楼」补生成。');
             queue??=audioQueue(runtime);
             const restored=await queue.get(i,chunks[i]);
@@ -428,7 +489,8 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         },release(i){queue?.release(i);}};
     }
     async function stored(p){
-        const record=await readRecording(p);
+        let record=await readRecording(p);
+        if(record?.narrationOwner)record=archivedRows?.[record.narrationOwner] || await library.record(record.narrationOwner);
         if(!record?.chunks?.length)throw new Error('第 '+(p.anchor+1)+' 段没有已保存录音，可点「朗读本楼」补生成。');
         return recordingTrack(p,record);
     }
@@ -440,6 +502,7 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
             try{
                 record=await readRecording(p);
                 if(!record?.chunks?.length || !Object.values(record.hashes || {}).some(Boolean))return;
+                if(continuous && record.narrationRevision!==narrationRevision)return;
                 const previous=legacyVoxQueue && !record.voxPerformance;
                 const expected=previous ? legacyVoxQueue : queue;
                 const exact=await Promise.all(record.chunks.map(async(row,i)=>{
@@ -459,13 +522,20 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
                 fallbackRecordings.set(p,record);
                 return;
             }
+            const span=record.chunks[0]?.narrationSpan;
+            const members=span ? paragraphs.slice(span[0],span[1]+1) : [p];
             if(record.chunks.every((_,i)=>record.hashes[i])){
                 if(archive){
-                    records[p.recordingKey]=record;
+                    for(const member of members)records[member.recordingKey]=member===p ? record : {hashes:{},narrationOwner:p.recordingKey};
                     if(!archivedRows?.[p.recordingKey])archiveChanged=true;
                 }
-                slots[p.anchor].resolve(recordingTrack(p,record,true));
+                const cached=recordingTrack(p,record,true);
+                for(const member of members){
+                    if(member!==p)mark(member.anchor,'已存录音');
+                    slots[member.anchor].resolve(cached);recorded.add(member.anchor);
+                }
             }else{
+                if(span)return;
                 slots[p.anchor].chunks=record.chunks.map(row=>({...row,anchor:p.anchor}));
                 partial.add(p);
             }
@@ -498,6 +568,33 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         slot.recording??=stored(paragraphs[anchor]);
         return slot.recording;
     }
+    const pendingPages=new Map();
+    const order=continuous ? paragraphs.slice(startAnchor).concat(paragraphs.slice(0,startAnchor)) : [];
+    let nextPage=0, tail=[];
+    function submitGroups(groups){
+        if(runtime.settings.transport==='comfy')enqueueStoryAudioBatches(groups.map(group=>group[0]),slots,runtime,startAnchor);
+        for(const members of groups){
+            const p=members[0],t=track(p,slots[p.anchor],members);
+            for(const member of members)slots[member.anchor].resolve(t);
+        }
+    }
+    // Cache hits can arrive before earlier uncached LLM batches. Keep only the
+    // last open narration group once the preceding pages are known.
+    function scheduleContinuous(ready,finish=false){
+        for(const p of ready)pendingPages.set(p.anchor,p);
+        const pages=tail;tail=[];
+        while(nextPage<order.length){
+            const p=order[nextPage];
+            if(pendingPages.delete(p.anchor))pages.push(p);
+            else if(!finish && !['已存录音','合成未完成'].includes(slots[p.anchor].state))break;
+            nextPage++;
+        }
+        const groups=contiguousStoryNarration(pages,slots,cfg.maxChars);
+        const last=groups.at(-1);
+        if(nextPage<order.length && last?.pure && last.length<cfg.maxChars)tail=groups.pop().pages;
+        mergeStoryNarration(groups,slots);
+        submitGroups(groups.map(g=>g.pages));
+    }
     async function stageAudio(pages,result){
         signal.throwIfAborted();
         const comfy=runtime.settings.transport==='comfy';
@@ -516,11 +613,8 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
             mark(anchor,'合成未完成');
             return false;
         });
-        if(comfy)enqueueStoryAudioBatches(ready,slots,runtime,startAnchor);
-        for(const p of ready){
-            const slot=slots[p.anchor];
-            slot.resolve(track(p,slot));
-        }
+        if(continuous)scheduleContinuous(ready);
+        else submitGroups(ready.map(p=>[p]));
     }
     const complete=archived?Promise.resolve():reuseRecordings().then(recorded=>loadReadingPlan(source,{...runtime,paragraphs,recorded,startAnchor,onBatch(pages,result){
         for(const {anchor} of pages)mark(anchor,'已提取');
@@ -529,16 +623,19 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         prepareAudio=prepareAudio.then(()=>stageAudio(ordered,result)).catch(error=>{
             for(const {anchor} of pages){slots[anchor].reject(error);mark(anchor,'合成未完成');}
         });
-    }},signal)).then(()=>prepareAudio).catch(recoverOldRecordings);
+    }},signal)).then(()=>prepareAudio).catch(async error=>{
+        if(continuous && !signal.aborted){await prepareAudio;scheduleContinuous([],true);}
+        return recoverOldRecordings(error);
+    });
     complete.catch(error=>{slots.forEach((slot,i)=>{
-        if(!slot.state){mark(i,'提取未完成');slot.reject(error);}
+        if(!slot.state || slot.state==='已提取'){mark(i,'提取未完成');slot.reject(error);}
     });});
     const archiveResult=archive && !archived ? complete.then(async()=>{
         await Promise.all(slots.map(slot=>slot.saved));
         if(!archiveChanged || Object.keys(records).length!==paragraphs.length)return;
         if(tooLarge)return 'oversize';
         signal.throwIfAborted();
-        const result=await library.saveStoryArchive({replyKey:archive.key,mode:cfg.mode,records,staged,legacyRecordings,
+        const result=await library.saveStoryArchive({replyKey:archive.key,mode:archiveMode,records,staged,legacyRecordings,
             valid:archive.valid},{maxReplies:cfg.maxFiles,maxMiB:cfg.maxMiB});
         if(result==='saved'){
             staged.clear();

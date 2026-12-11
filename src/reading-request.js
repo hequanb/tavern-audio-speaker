@@ -1,3 +1,5 @@
+import { beginRawDebug, rawDebugError, rawHttpDebugError } from './raw-debug.js';
+
 const sampleSpeechTemplate = {
     method:'POST', encoding:'json',
     headers:{ Authorization:'Bearer {{secret.apiKey}}' },
@@ -27,10 +29,13 @@ function replaceTokens(value, variables) {
 }
 
 function templateRequest(config,settings,segment,profile,key,signal,preview=false) {
-    const request=()=>sendTemplateRequest(config,settings,segment,profile,key,signal,preview);
+    const source=segment.debugSource;
+    const op=preview?undefined:beginRawDebug('tts.template',source?.scope,source?.anchors,source);
+    const request=()=>sendTemplateRequest(config,settings,segment,profile,key,signal,preview,op)
+        .catch(error=>{rawDebugError(op,error);throw error;});
     return preview?request():traceDiagnostic('speech.template',request);
 }
-async function sendTemplateRequest(config, settings, segment, profile, key, signal, preview) {
+async function sendTemplateRequest(config, settings, segment, profile, key, signal, preview, op) {
     const t = JSON.parse(config);
     const vars = {
         'config.model':settings.model, 'segment.text':plainSpeechText(segment.text), 'segment.language':segment.language || profile?.language || '',
@@ -64,7 +69,21 @@ async function sendTemplateRequest(config, settings, segment, profile, key, sign
         headers['Content-Type'] = 'application/json';
         body = JSON.stringify(values);
     }
+    op?.add('request',{method,encoding:t.encoding||'json',body:values},false,[key],[profile?.referenceAudio]);
+    if(op){
+        const fields={};
+        function collect(template,value){
+            if(typeof template==='string'){
+                for(const [token,label] of [['segment.text','ttsText'],['segment.tone','instructions'],['voice.value','voice'],['segment.language','language']]){
+                    if(template.includes('{{'+token+'}}') && typeof value==='string')fields[label]=value;
+                }
+            }else if(template && typeof template==='object')for(const [k,v] of Object.entries(template))collect(v,value?.[k]);
+        }
+        collect(t.body,values);
+        op.add('lines',[{...segment.debugSource,...fields}],false,[key],[profile?.referenceAudio]);
+    }
     const response = await fetch(endpoint,{method,headers,body,signal,credentials:'omit',redirect:'error'});
+    if(!response.ok)await rawHttpDebugError(op,response,[key]);
     if (!response.ok) throw new Error('语音服务 HTTP '+response.status);
     let audio;
     const type = t.response?.type || 'audio';
@@ -82,6 +101,7 @@ async function sendTemplateRequest(config, settings, segment, profile, key, sign
         } else throw new Error('未知的音频响应类型。');
     }
     if (!audio.size || /json|text\/html/iu.test(audio.type)) throw new Error('服务未返回音频。');
+    op?.add('response',{status:response.status,type:audio.type,size:audio.size});
     return audio;
 }
 
@@ -132,23 +152,30 @@ async function requestExtractionModels(address,secret,signal,send) {
     return [...new Set(names)];
 }
 
-function readingModel(cfg,secret,system,input,signal) {
-    return traceDiagnostic('llm.http',()=>requestReadingModel(cfg,secret,system,input,signal));
+function readingModel(cfg,secret,system,input,signal,op) {
+    return traceDiagnostic('llm.http',()=>requestReadingModel(cfg,secret,system,input,signal,op));
 }
-async function requestReadingModel(cfg, secret, system, input, signal) {
+async function requestReadingModel(cfg, secret, system, input, signal, op) {
     if (!cfg.llmUrl?.trim() || !cfg.llmModel?.trim()) {
         throw new Error('请在「文本模型与内置提取预设」填写插件的提取 API 地址和模型，再保存朗读设置。');
     }
     const chat=extractionEndpoints(cfg.llmUrl).chat;
     const auth=extractionAuth(typeof secret==='function' ? await secret(cfg.llmUrl) : secret);
+    const payload={model:cfg.llmModel,stream:false,messages:[{role:'system',content:system},{role:'user',content:input}]};
+    const secretValues=[auth.Authorization,auth.Authorization?.slice(7)];
+    op?.add('request',payload,false,secretValues);
     const response = await fetch(chat,{
         method:'POST',credentials:'omit',redirect:'error',signal,
         headers:{'Content-Type':'application/json',...auth},
-        body:JSON.stringify({model:cfg.llmModel,stream:false,messages:[{role:'system',content:system},{role:'user',content:input}]})
+        body:JSON.stringify(payload)
     });
+    if(!response.ok)await rawHttpDebugError(op,response,secretValues);
     if (response.status===401) throw new Error('提取模型 HTTP 401。'+(auth.Authorization
         ? '请求已带上提取密钥，但文本服务拒绝了它。请核对服务地址和该服务的密钥，修改后点「保存朗读设置」。'
         : '此次请求没有提取密钥。请在「文本模型与内置提取预设」填写提取 API 密钥后点「保存朗读设置」。'));
     if (!response.ok) throw new Error('提取模型 HTTP '+response.status);
-    return (await response.json()).choices?.[0]?.message?.content;
+    if(!op)return (await response.json()).choices?.[0]?.message?.content;
+    const raw=await response.text();
+    op.add('response',raw,false,secretValues);
+    return JSON.parse(raw).choices?.[0]?.message?.content;
 }

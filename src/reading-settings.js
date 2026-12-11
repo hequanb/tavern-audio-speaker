@@ -1,5 +1,5 @@
 const readerDefaults = {
-    mode:'original', autoStory:'on', nextFloor:'on', storyPauseMs:500, liveMeeting:'on', speakerPauseMs:500, extractor:'http', llmUrl:'', llmModel:'',
+    mode:'original', continuousNarration:'off', autoStory:'on', nextFloor:'on', storyPauseMs:500, liveMeeting:'on', speakerPauseMs:500, extractor:'http', llmUrl:'', llmModel:'',
     storyTextChars:6000, maxChars:420, concurrency:2, narrator:'', male:'', female:'', maxFiles:0, maxMiB:100,
     actorPath:'', books:'', template:'', designTemplate:'', autoGuide:'off', line:50, allowDefault:true
 };
@@ -29,11 +29,12 @@ function readerConfig(context,settings=readSettings(context)) {
 function readerPanel(panel, getContext, library, stop, say, meetingRule, openReader, refreshVoiceEditor, licenseComment) {
     const doc = panel.ownerDocument;
     const details = doc.createElement('details');
+    details.dataset.managerReader='';
     details.innerHTML = '<summary>朗读设置 · 小队商议、正文与录音</summary>';
     panel.querySelector('.aistudio-tts-body').prepend(details);
     const fields = {};
     const savedStatus=doc.createElement('p');savedStatus.setAttribute('role','status');
-    let group=readerGroup(details,'外部多角色对话',true);
+    let group=readerGroup(details,'外部多角色对话',true,'meeting');
     function field(id,label,type='text',items) {
         const row = doc.createElement('label');
         row.textContent = label;
@@ -56,7 +57,7 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     readerNote(group,'上一位说完后再让下一位开口。同一个人接着说时保持连贯。整轮 VoxCPM2 录音会保存所选间隔，调整后首次播放会重新合成。');
     readerNote(group,'档案来自当前人物表、场景人物牌和已绑定的角色音色；同名人物优先按稳定标识匹配。插件也会查指定参考书，未指定时查本卡和本聊天绑定的世界书，仅读取与发言者同名或明确以其命名的档案条目。缺少资料时按本轮原话判断，声线不明的路人使用通用默认声。');
     meetingGuides(group,meetingRule,licenseComment);
-    group=readerGroup(details,'文本模型与内置提取预设');
+    group=readerGroup(details,'文本模型与内置提取预设',false,'extraction');
     field('extractor','人物与语气提取','',[['http','使用插件的文本模型（默认）'],['off','关闭提取，正文按原文朗读']]);
     const extractionHelp=readerNote(group,'');
     field('autoGuide','商议中维护角色配音设定','',[['off','仅判断当句语气'],['on','同一次提取中维护常驻角色的声音提示词']]);
@@ -160,8 +161,8 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
             if(modelRequest===active){modelRequest=undefined;getModels.disabled=false;}
         }
     }
-    const reloadPromptPresets=attachPromptPresets(readerGroup(details,'文本 LLM 提示词预设'),getContext,stop);
-    group=readerGroup(details,'人物资料与别名（可选）');
+    const reloadPromptPresets=attachPromptPresets(readerGroup(details,'文本 LLM 提示词预设',false,'presets'),getContext,stop);
+    group=readerGroup(details,'人物资料与别名（可选）',false,'people');
     field('actorPath','本卡人物表字段路径');
     readerNote(group,'例如 stat_data.cast。填写当前角色卡的人物表路径，层级之间用英文点。留空会跳过人物表。');
     readerNote(group,'路径找不到时，模型仍可参考发言署名和插件已存的角色；可用的人物资料会变少。检查只读取最近一个助手楼层，不会修改游戏变量。');
@@ -188,11 +189,13 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     fields.books.placeholder='可留空。这里仅读取人物资料，配音规则可在上方复制。';
     readerNote(group,'例：同伴档案#林舟。只填书名会查条目标题里含候选人名的条目。用于补充提取资料；留空可照常使用，书架绑定保持原样。');
     const peopleGroup=group;
-    group=readerGroup(details,'正文朗读与播放');
+    group=readerGroup(details,'正文朗读与播放',false,'story');
     field('autoStory','新正文生成完毕后自动朗读','',[['on','开启'],['off','关闭']]);
     readerNote(group,'新楼从第一段开始播放。已有楼层可随时手动播放。浏览器要求先交互时，点「播放」即可开始。');
     field('storyTextChars','每次文本提取最多正文字数','number');
     readerNote(group,'文本 LLM 一批分析多少正文，默认 6000 字。尽量按整段凑到上限，单段超长才拆。人物资料、提示词和前文另计。每批结果会马上交给语音合成，后续批次继续提取。');
+    field('continuousNarration','整楼连播的旁白','',[['off','逐段合成'],['on','相邻旁白连续合成']]);
+    readerNote(group,'连续合成沿用首段演法，遇到对话、语言变化或字数上限时分开。整楼回放按旁白组播放；从某段单独开始或跟读时按段合成，可准确定位。');
     field('storyPauseMs','正文换段或换人停顿','',pauseOptions);
     readerNote(group,'换到下一段，或同段里旁白与人物交替、人物换人时，默认留半秒。同一段里同一人因字数拆开的录音连续播放。跟读时等阅读线和音频就绪的时间计入间隔。');
     field('nextFloor','提前准备下一楼正文','',[['on','开启'],['off','关闭']]);
@@ -203,12 +206,12 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     readerNote(group,'50 表示阅读区中线。跟读时，段落滚到这条线才开始播放。已提取的段落会在后台合成并保存。');
     button('打开剧情朗读',openReader);
     readerNote(group,'打开当前存档的正文楼层列表，可选楼层朗读、跟读或播放已有录音。');
-    group=readerGroup(details,'声音缺失与合成分段');
+    group=readerGroup(details,'声音缺失与合成分段',false,'limits');
     field('allowDefault','实名角色未绑定时','',[['true','使用通用默认音色'],['false','暂停并提示绑定']]);
     readerNote(group,'新出现或自动添加的角色默认用通用音色。想给角色单独配音，在「角色音色」绑定并保存。想逐一检查角色绑定时，可以选暂停提示。路人男声、女声使用对应预设。');
     field('maxChars','每个 TTS 请求最多字符','number'); field('concurrency','语音合成并发请求','',[['1','1'],['2','2']]);
     readerNote(group,'TTS 一次合成多少文字，默认 420 字。ComfyUI 会把放得下的完整段落装进同一个任务，到上限再另开一批，各段分别返回录音。单音频 API 只合并同段连续且角色、语言、语气相同的台词。并发数控制同时提交的任务数。');
-    group=readerGroup(details,'自定义语音 API（高级）');
+    group=readerGroup(details,'自定义语音 API（高级）',false,'template');
     readerNote(group,'支持标准语音 API 请求的服务可留空。其他语音服务可按接口说明编写 JSON 模板。示例会填入编辑框，保存后才生效。');
     field('template','自定义 HTTP 合成模板（留空使用标准语音 API 请求）','area');
     button('载入示例模板',()=>{
@@ -226,7 +229,7 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     group.append(preview);
     field('designTemplate','声音设计请求模板（可选）','area');
     readerNote(group,'本机 VoxCPM2 留空即可。其他服务若有从文字设计声音的接口，可按它的文档填写独立模板：{{segment.tone}} 是声音描述，{{segment.text}} 是试听台词。模板须返回可播放音频，普通合成模板须使用 {{voice.referenceAudio}} 才能复用选中的样音。');
-    group=readerGroup(details,'录音保存位置与空间');
+    group=readerGroup(details,'录音保存位置与空间',false,'storage');
     const loc = doc.createElement('p');loc.setAttribute('role','status');group.append(loc);
     function updateLocation(){loc.textContent='音频位置：'+library.location();}
     library.ready.then(updateLocation,e=>say(e.message));
@@ -262,7 +265,7 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     const save=button('保存朗读设置',async()=>{
         const ctx=getContext(), settings=readSettings(ctx), reader=settings.reader||{};
         const collect = keys=>Object.fromEntries(keys.map(k=>[k,fields[k].value.trim()]));
-        const general=collect(['mode','autoStory','nextFloor','liveMeeting','extractor','llmUrl','llmModel','autoGuide']);
+        const general=collect(['mode','continuousNarration','autoStory','nextFloor','liveMeeting','extractor','llmUrl','llmModel','autoGuide']);
         general.speakerPauseMs=Number(fields.speakerPauseMs.value);
         general.storyPauseMs=Number(fields.storyPauseMs.value);
         if(general.extractor==='http' && (general.llmUrl || general.llmModel || fields.llmKey.value.trim()))extractionEndpoints(general.llmUrl);
@@ -305,6 +308,9 @@ function readerPanel(panel, getContext, library, stop, say, meetingRule, openRea
     });
     save.title='应用以上选项并停止当前朗读';details.append(savedStatus);
     readerNote(details,'改完选项点「保存朗读设置」生效，同时停止当前朗读。复制规则、检查人物表和切换录音位置可直接使用。');
+    const saveBar=doc.createElement('div');
+    saveBar.dataset.managerReaderSave='';saveBar.className='tas-reader-save';
+    saveBar.append(save,savedStatus);details.append(saveBar);
     reload();
     return {config:cfg, reload, updateLocation, secret:extractionKey,
         dispose:()=>{statusRevision++;resetModels();fields.llmKey.value='';details.remove();}};
