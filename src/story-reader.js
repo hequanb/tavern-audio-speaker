@@ -466,7 +466,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
             const badge=page.createElement('details'),summary=page.createElement('summary'),body=page.createElement('div');
             badge.className='tas-sentence-debug';summary.textContent='配音详情';badge.append(summary,body);
             badge.ontoggle=()=>{if(!badge.open){body.replaceChildren();return;}
-                mountSentenceInspection(body,detail=>lookupDebug({type:storyReadingEvent,phase:'debug',floor:c.floor,anchor,rows,detail}));};
+                mountSentenceInspection(body,(detail,requestId)=>lookupDebug({type:storyReadingEvent,phase:'debug',floor:c.floor,anchor,rows,detail,requestId}));};
             p.element.after(badge);c.debugBadges.push(badge);
         });
     }
@@ -479,6 +479,11 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         for(const [root,c] of controls)if(!root.isConnected || !c.bar.isConnected){controls.delete(root);clearBadges(c);c.bar.remove();}
         for(const node of page.querySelectorAll(replySelector)){
             const floor=Number(node.getAttribute('mesid'));
+            const control=controls.get(node);
+            if(control && control.floor!==floor){
+                if(active?.control===control)stop();
+                clearBadges(control);control.bar.remove();controls.delete(node);
+            }
             if(!controls.has(node) && latestMessage(floor)?.is_user===false && node.querySelector('.mes_text'))addControl(node,floor);
         }
         for(const c of controls.values())syncBadges(c,latestMessage(c.floor));
@@ -486,9 +491,21 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
     }
     function schedule(){if(!frame)frame=view.requestAnimationFrame(sync);}
     const observer=new view.MutationObserver(changes=>{
-        if(changes.some(c=>!c.target.parentElement?.closest('.aistudio-story-tts') && !c.target.closest?.('.aistudio-story-tts')))schedule();
+        let changed=false;
+        for(const mutation of changes){
+            const target=mutation.target;
+            if(panel.contains(target) || target.closest?.('.aistudio-story-tts,.tas-sentence-debug'))continue;
+            const nodes=[...mutation.addedNodes,...mutation.removedNodes];
+            if(nodes.length && nodes.every(n=>n.matches?.('.tas-sentence-debug')))continue;
+            if(target.closest?.('.mes_text')){
+                const control=controls.get(target.closest(replySelector));
+                if(control)delete control.debugRaw;
+            }
+            changed=true;
+        }
+        if(changed)schedule();
     });
-    observer.observe(page.body,{childList:true,subtree:true});
+    observer.observe(page.body,{childList:true,subtree:true,attributes:true,attributeFilter:['mesid']});
     function gesture(e){
         if(!e.isTrusted || (e.type==='keydown' && !['ArrowDown','ArrowUp','PageDown','PageUp',' ','End','Home'].includes(e.key)))return;
         gestureUntil=Date.now()+1100;
@@ -528,7 +545,7 @@ function mountStory({panel, settings, getContext, key, stopPreview, refreshProfi
         const host=page.createElement('section'), popup=new ctx.Popup(host,ctx.POPUP_TYPE?.DISPLAY||4,'',{wide:true,leftAlign:true});
         debugPopup=popup;
         void popup.show().finally(()=>{if(debugPopup===popup)debugPopup=undefined;});
-        mountSentenceInspection(host,detail=>lookupDebug({...data,detail}));
+        mountSentenceInspection(host,(detail,requestId)=>lookupDebug({...data,detail,requestId}));
     });
     function debugChanged(){if(!readRawDebugEnabled())debugPopup?.complete(null);schedule();}
     page.addEventListener('tas-raw-debug-change',debugChanged);

@@ -14,7 +14,7 @@ function mountSettingsNavigation(panel, ui, initial) {
     route.textContent='当前设置';const picker=doc.createElement('select');picker.className='text_pole';
     route.append(picker);header.append(nav,route);body.prepend(header);
     const raw=doc.createElement('section');raw.dataset.managerView='raw';body.append(raw);
-    const disposeLogs=mountRawDebug(raw);
+    const logs=mountRawDebug(raw);
     const nodes=[...body.querySelectorAll('[data-manager-view]')];
     const sections=new Map(), buttons=new Map(), last=new Map();
     const castTools=doc.createElement('div');castTools.className='tas-manager-cast';
@@ -43,19 +43,22 @@ function mountSettingsNavigation(panel, ui, initial) {
             break;
         }
     }
-    let currentTab;
+    let currentTab,currentView;
+    const syncLogs=()=>logs.setVisible(currentView==='raw' && panel.open);
+    panel.addEventListener('toggle',syncLogs);
     function choose(tabKey,wanted){
         const item=tabs.find(([id])=>id===tabKey);if(!item)return;
         const options=item[2].filter(([view])=>sections.has(view));
         if(!options.length)return;
         const selected=options.some(([key])=>key===wanted)?wanted:options[0][0];
-        currentTab=tabKey;last.set(tabKey,selected);
+        currentTab=tabKey;currentView=selected;last.set(tabKey,selected);
         for(const [key,button] of buttons)button.setAttribute('aria-pressed',String(key===tabKey));
         picker.replaceChildren(...options.map(([key,title])=>{const o=doc.createElement('option');o.value=key;o.textContent=title;return o;}));
         picker.value=selected;route.hidden=options.length===1;
         for(const [key,node] of sections)node.hidden=key!==selected;
         castTools.hidden=tabKey!=='cast'||selected==='people';
         if(readerSave)readerSave.hidden=!readerViews.has(selected);
+        syncLogs();
     }
     for(const [id,title,options] of tabs){
         if(!options.some(([key])=>sections.has(key)))continue;
@@ -64,5 +67,5 @@ function mountSettingsNavigation(panel, ui, initial) {
     }
     picker.onchange=()=>{choose(currentTab,picker.value);returnToControls();};
     choose(initial?.model?'read':'service');
-    return {close:disposeLogs,editActor:()=>choose('cast','actor')};
+    return {close(){panel.removeEventListener('toggle',syncLogs);logs.close();},editActor:()=>choose('cast','actor')};
 }

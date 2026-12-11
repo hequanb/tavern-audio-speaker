@@ -8,12 +8,13 @@ export async function storyLayoutDebugScope(source){
 }
 
 function makeReadingDebugLookup({chatId,latestMessage,meetingProgressKey}){
-    const empty=()=>({enabled:readRawDebugEnabled(),lines:[],records:[]});
+    const empty=()=>({enabled:readRawDebugEnabled(),lines:[],records:[],selectedRequestId:null});
     return async data=>{
         if(data.phase==='debug-enabled'||!readRawDebugEnabled())return empty();
         if(!Number.isSafeInteger(data.anchor)||data.anchor<0)return empty();
         const chat=chatId();
         if(!chat)return empty();
+        const options={detail:data.detail===true,requestId:data.requestId};
         let scope;
         if(data.type===storyReadingEvent){
             if(!Number.isSafeInteger(data.floor)||data.floor<0)return empty();
@@ -24,10 +25,10 @@ function makeReadingDebugLookup({chatId,latestMessage,meetingProgressKey}){
             if(data.anchor>=indices.length)return empty();
             const source={raw:msg.mes,identity:storyMessageIdentity(chat,msg,data.floor),pieces:indices.map(i=>body[i])};
             scope=await storyLayoutDebugScope(source);
-            let answer=await queryRawDebug(scope,data.anchor,{detail:data.detail===true});
+            let answer=await queryRawDebug(scope,data.anchor,options);
             if(!answer.records.length && indices.length<body.length){
                 scope=await storyLayoutDebugScope({...source,pieces:body});
-                answer=await queryRawDebug(scope,indices[data.anchor],{detail:data.detail===true});
+                answer=await queryRawDebug(scope,indices[data.anchor],options);
             }
             const current=latestMessage(data.floor);
             return chat===chatId() && current?.mes===source.raw &&
@@ -39,7 +40,7 @@ function makeReadingDebugLookup({chatId,latestMessage,meetingProgressKey}){
         const rows=data.rows.map(row=>meetingSpeechRow(row,'extract'));
         if(rows.some(r=>!r))return empty();
         scope=rawDebugMeetingScope(await meetingProgressKey(rows,id));
-        const answer=await queryRawDebug(scope,data.anchor,{detail:data.detail===true});
+        const answer=await queryRawDebug(scope,data.anchor,options);
         return chat===chatId()?answer:empty();
     };
 }
@@ -89,13 +90,35 @@ function mountSentenceInspection(host,read){
         }
         if(!r.records.length)return;
         const details=doc.createElement('details'),summary=doc.createElement('summary'),pre=doc.createElement('pre');
-        summary.textContent='查看原始请求与回复';details.append(summary,pre);host.append(details);
-        let rev=0;details.ontoggle=async()=>{
-            const n=++rev;if(!details.open){pre.textContent='';return;}
+        summary.textContent='查看原始请求与回复';
+        const choose=doc.createElement('label'),picker=doc.createElement('select');
+        choose.textContent='选择请求 ';choose.append(picker);
+        for(const record of r.records){
+            const item=doc.createElement('option');item.value=String(record.id);
+            item.textContent='#'+record.id+' · '+record.stage+' · '+record.state;picker.append(item);
+        }
+        const older=doc.createElement('input');older.type='number';older.min='1';older.step='1';older.hidden=true;
+        older.setAttribute('aria-label','更早的本句请求编号');older.placeholder='输入请求编号';
+        if(r.records.length>=50){
+            const item=doc.createElement('option');item.value='';item.textContent='按编号查更早的请求';picker.append(item);
+        }
+        details.append(summary,choose,older,pre);host.append(details);
+        let rev=0;
+        async function load(){
+            const n=++rev;
+            if(!details.open){pre.textContent='';return;}
+            older.hidden=picker.value!=='';
+            const id=picker.value?Number(picker.value):older.valueAsNumber;
+            if(!Number.isSafeInteger(id)||id<1){pre.textContent='请填入日志中的请求编号。';return;}
             pre.textContent='读取中…';
-            try{const full=await read(true);if(current()&&n===rev)pre.textContent=JSON.stringify(full.records,null,2);}
-            catch(e){if(current()&&n===rev)pre.textContent=String(e.message);}
-        };
+            try{
+                const full=await read(true,id);
+                if(!current()||n!==rev||!details.open)return;
+                const record=full.records.find(item=>item.id===full.selectedRequestId);
+                pre.textContent=record?JSON.stringify(record,null,2):'本句没有该编号的记录，或日志已清空。';
+            }catch(e){if(current()&&n===rev)pre.textContent=String(e.message);}
+        }
+        details.ontoggle=load;picker.onchange=load;older.onchange=load;
     }
     show().catch(e=>{if(current())note.textContent=String(e.message);});
 }

@@ -28,6 +28,19 @@ function debugClean(value, secrets=[], omitted=[]) {
     return visit(value);
 }
 
+// Error details can echo submitted values under arbitrary service-specific fields.
+// Keep the reference and token redactions for the entire request, including errors.
+function rawRequestRedactor(){
+    const secrets=new Set(), audio=new Set();
+    const omitAudio=value=>{if(typeof value==='string' && value)audio.add(value);};
+    function clean(value,keys=[],samples=[]){
+        for(const key of keys)if(key)secrets.add(key);
+        for(const sample of samples)omitAudio(sample);
+        return debugClean(value,secrets,audio);
+    }
+    return {clean,omitAudio};
+}
+
 function rawDebugDb(view){
     return new Promise((resolve,reject)=>{
         const req=view.indexedDB.open('tavern-audio-speaker-raw-debug',1);
@@ -64,11 +77,10 @@ export function createRawJournal(view,changed=()=>{}){
             if(epoch!==frozen || closed)return;
             const req=tx.objectStore('requests').add(row);req.onsuccess=()=>out(req.result);
         }).catch(fail);
-        const redactions=new Set();
+        const redactor=rawRequestRedactor();
         function add(type,value,isError=false,secrets=[],omit=[]){
             if(!enabled || epoch!==frozen || cycle!==captureCycle || closed)return;
-            for(const token of secrets)if(token)redactions.add(token);
-            const event={type,time:Date.now(),data:debugClean(value,[...redactions],omit)};
+            const event={type,time:Date.now(),data:redactor.clean(value,secrets,omit)};
             return id.then(op=>{
                 if(!op || epoch!==frozen || closed)return;
                 return txn(['requests','events'],'readwrite',tx=>{
@@ -88,7 +100,7 @@ export function createRawJournal(view,changed=()=>{}){
             }).then(changed).catch(fail);
         }
         if(meta!==undefined)add('source',meta);
-        return {id,add};
+        return {id,add,omitAudio:redactor.omitAudio};
     }
     function list(limit=20,errors=false,anchor,skip=0){
         return txn(['requests'],'readonly',(tx,out)=>{
@@ -102,13 +114,16 @@ export function createRawJournal(view,changed=()=>{}){
                 const {anchors,lines,...summary}=c.value;rows.push(anchor===undefined?summary:{...summary,lines});c.continue();};
         });
     }
+    function request(id){return txn(['requests'],'readonly',(tx,out)=>{
+        const req=tx.objectStore('requests').get(id);req.onsuccess=()=>out(req.result);
+    });}
     function events(id){return txn(['events'],'readonly',(tx,out)=>{
         const req=tx.objectStore('events').index('op').getAll(id);req.onsuccess=()=>out(req.result);
     });}
     async function clear(){epoch++;await txn(['events','requests'],'readwrite',tx=>{
         tx.objectStore('events').clear();tx.objectStore('requests').clear();
     });error='';changed();}
-    return {begin,list,events,clear,enable,get enabled(){return enabled;},get error(){return error;},
+    return {begin,list,request,events,clear,enable,get enabled(){return enabled;},get error(){return error;},
         close(){closed=true;epoch++;dbPromise?.then(d=>d.close()).catch(()=>{});}};
 }
 export function beginRawDebug(stage,scope,anchors,meta){return rawDebugLive?.begin(stage,scope,anchors,meta);}
@@ -130,7 +145,9 @@ export function debugAnchors(row){
 export function speechDebugSource(segment,profile,scope){
     if(!rawDebugLive?.enabled)return;
     return {scope,anchors:debugAnchors(segment),anchor:segment.anchor,speaker:segment.speaker??profile?.name,
-        text:segment.text,language:segment.language||profile?.language,tone:segment.tone,offset:segment.offset,
+        text:segment.text,sourceText:segment.sourceText??segment.text,
+        ...(segment.narrationSources && {narrationSources:segment.narrationSources}),
+        language:segment.language||profile?.language,tone:segment.tone,offset:segment.offset,
         voice:profile?.voice,reference:profile?.referenceName};
 }
 export async function rawHttpDebugError(op,response,secrets){
@@ -142,20 +159,38 @@ export async function rawHttpDebugError(op,response,secrets){
 export function rawDebugCache(scope,rows){
     if(!rawDebugLive?.enabled)return;
     const op=beginRawDebug('cache.hit',scope,rows.flatMap(debugAnchors));
-    const lines=rows.map(r=>({...speechDebugSource(r,null,scope),sourceText:r.text}));
+    const lines=rows.map(r=>speechDebugSource(r,null,scope));
     op?.add('cache.hit',lines);op?.add('lines',lines);
 }
-export async function queryRawDebug(scope,anchor,{detail=false}={}){
+export async function queryRawDebug(scope,anchor,{detail=false,requestId}={}){
     const journal=rawDebugLive;
-    if(!journal?.enabled || typeof scope!=='string' || !Number.isSafeInteger(anchor))return {enabled:false,lines:[],records:[]};
-    const list=await journal.list(50,false,JSON.stringify([scope,anchor]));
-    const lines=[],records=[];
-    for(const {lines:projection,...row} of list || []){
-        for(const line of projection||[])if(line.anchors?.includes(anchor)||line.anchor===anchor)
-            lines.push({...line,sourceText:line.sourceText??line.text,requestId:row.id,state:row.state,stage:row.stage});
-        records.push(detail?{...row,events:await journal.events(row.id)}:row);
+    const unavailable={enabled:false,lines:[],records:[],selectedRequestId:null};
+    if(!journal?.enabled || typeof scope!=='string' || !Number.isSafeInteger(anchor) || anchor<0)return unavailable;
+    const anchorKey=JSON.stringify([scope,anchor]);
+    const list=await journal.list(50,false,anchorKey) || [];
+    const wanted=requestId===undefined?list[0]?.id:requestId;
+    let selected;
+    if(detail && Number.isSafeInteger(wanted) && wanted>0){
+        selected=list.find(r=>r.id===wanted);
+        if(!selected && requestId!==undefined){
+            const previous=await journal.request(wanted);
+            if(previous?.anchors.includes(anchorKey)){
+                const {anchors,...older}=previous;
+                list.push(older);selected=older;
+            }
+        }
     }
-    return journal.enabled?{enabled:true,lines,records}:{enabled:false,lines:[],records:[]};
+    const lines=[],records=[];
+    for(const {lines:projection,...row} of list){
+        for(const {narrationSources,...line} of projection||[]){
+            if(!line.anchors?.includes(anchor) && line.anchor!==anchor)continue;
+            const paragraph=narrationSources?.[anchor-line.anchors?.[0]];
+            lines.push({...line,sourceText:line.sourceText??line.text,...paragraph,requestId:row.id,state:row.state,stage:row.stage});
+        }
+        if(selected?.id===row.id)row.events=await journal.events(row.id);
+        records.push(row);
+    }
+    return journal===rawDebugLive && journal.enabled?{enabled:true,lines,records,selectedRequestId:selected?.id??null}:unavailable;
 }
 
 export function mountRawDebug(panel){
@@ -169,9 +204,9 @@ export function mountRawDebug(panel){
     const get=k=>box.querySelector('[data-'+k+']'), err=get('err');
     const areas=[get('errors'),get('all')];
     for(const a of areas)a.style.cssText='max-height:22rem;overflow:auto;overscroll-behavior:contain';
-    let timer,rev=0,skip=0,closed=false,paused=false,pending=false;
+    let timer,rev=0,skip=0,closed=false,visible=false,paused=false,pending=false;
     const viewLimit=()=>Math.max(1,Math.min(200,Math.floor(Number(get('limit').value)||20)));
-    function update(){if(closed)return;if(paused||skip){pending=true;get('resume').hidden=false;return;}if(!timer)timer=view.setTimeout(()=>{timer=null;refresh().catch(e=>{err.textContent=String(e);});},100);}
+    function update(){if(closed || !visible)return;if(paused||skip){pending=true;get('resume').hidden=false;return;}if(!timer)timer=view.setTimeout(()=>{timer=null;refresh().catch(e=>{err.textContent=String(e);});},100);}
     const journal=createRawJournal(view,update);rawDebugLive=journal;
     const toggle=get('on');toggle.checked=journal.enabled;
     function latest(){skip=0;paused=false;pending=false;get('resume').hidden=true;areas.forEach(a=>{a.scrollTop=0;});update();}
@@ -193,7 +228,7 @@ export function mountRawDebug(panel){
             details.ontoggle=()=>{if(details.open)load();else details.lastChild.textContent='';};}
         details.firstChild.textContent='#'+row.id+' · '+new Date(row.time).toLocaleTimeString()+' · '+row.stage+' · '+row.state;
         async function load(){const marker=(details._version||0)+1;details._version=marker;
-            try{const events=await journal.events(row.id);if(details.open && marker===details._version)details.lastChild.textContent=(events||[]).map(e=>e.type+'\n'+(typeof e.data==='string'?e.data:JSON.stringify(e.data,null,2))).join('\n\n');}
+            try{const events=await journal.events(row.id);if(visible && details.isConnected && details.open && marker===details._version)details.lastChild.textContent=(events||[]).map(e=>e.type+'\n'+(typeof e.data==='string'?e.data:JSON.stringify(e.data,null,2))).join('\n\n');}
             catch(e){err.textContent=String(e);}}
         if(details.open && details.dataset.state!==row.state)load();
         details.dataset.state=row.state;return details;
@@ -214,6 +249,12 @@ export function mountRawDebug(panel){
             nodes.forEach((node,j)=>{if(area.children[j]!==node)area.insertBefore(node,area.children[j]||null);});
         });
     }
-    update();notify();
-    return ()=>{closed=true;rev++;view.clearTimeout(timer);journal.close();if(rawDebugLive===journal)rawDebugLive=undefined;box.remove();};
+    function setVisible(next){
+        if(visible===next)return;
+        visible=next;rev++;view.clearTimeout(timer);timer=null;
+        if(visible){latest();return;}
+        for(const area of areas)area.replaceChildren();
+    }
+    notify();
+    return {setVisible,close(){setVisible(false);closed=true;journal.close();if(rawDebugLive===journal)rawDebugLive=undefined;box.remove();}};
 }

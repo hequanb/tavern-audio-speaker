@@ -115,10 +115,24 @@ async function browserChecks(){
             await new Promise(r=>setTimeout(r,25));
         }
         check(spoken?.instructions?.includes('句尾轻收') && spoken?.tone==='轻声','per-line actual TTS: '+JSON.stringify(hit.lines));
-        check(JSON.stringify(hit.records).includes('broken-field'),'raw failed model response missing');
+        check(hit.records.filter(r=>r.events).length===1,'expanded more than one request');
+        const failed=hit.records.find(r=>r.stage==='llm.story'&&r.error);
+        const selected=await request('debug',{...scope,detail:true,requestId:failed.id});
+        check(selected.selectedRequestId===failed.id && JSON.stringify(selected.records).includes('broken-field'),'raw failed model response missing');
         doc.querySelector('[data-limit]').value='1';doc.querySelector('[data-limit]').dispatchEvent(new win.Event('change'));
         await wait(()=>doc.querySelectorAll('[data-all] details').length===1);
         check((await request('debug',scope)).records.length>1,'tail filter deleted history');
+        tab('连接');check(!sel('[data-all] details'),'hidden log pane retained expanded payloads');
+        tab('调试');await wait(()=>!!sel('[data-all] details'));
+        const mes=sel('#chat .mes');
+        ctx.chat.push({...ctx.chat[0],extra:{},send_date:'next'});
+        const beforeMove=sel('.tas-sentence-debug');mes.setAttribute('mesid','1');
+        await wait(()=>sel('.tas-sentence-debug') && sel('.tas-sentence-debug')!==beforeMove);
+        const moved=sel('.tas-sentence-debug');moved.open=true;await wait(()=>moved.textContent.includes('本句没有'));
+        ctx.chat[1].mes='第一段。\n\n第二段。';sel('.mes_text').innerHTML='<p>第一段。</p>';
+        await wait(()=>sel('.mes_text p + .tas-sentence-debug'));
+        const later=doc.createElement('p');later.textContent='第二段。';sel('.mes_text').append(later);
+        await wait(()=>later.nextElementSibling?.matches('.tas-sentence-debug'));
         toggle.click();await wait(()=>!sel('.tas-sentence-debug'));check(!(await request('debug-enabled')).enabled,'probe still enabled');
         win.plugin.onDeactivate();check(!sel('[data-extension-id]'),'leaked settings after unmount');
         win.plugin.onActivate();check(doc.querySelectorAll('.tas-manager-nav').length===1,'duplicate nav after remount');

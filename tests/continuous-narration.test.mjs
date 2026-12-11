@@ -54,7 +54,7 @@ function environment(t,{maxChars=70,archive=false,llm=false}={}){
         await reader.complete;await reader.archiveResult;
         return performance;
     }
-    return {open,play,speech,analysis,archives};
+    return {open,play,speech,analysis,archives,records};
 }
 const piece=text=>({name:'',text});
 
@@ -75,6 +75,7 @@ test('grouped archive resolves member anchors, replays with zero new requests an
     assert.deepEqual(await play(first,2),['天黑。\n起风。']);
     const records=Object.values(archives.get('original-continuous'));
     assert.equal(records.filter(r=>r.chunks).length,1);
+    assert.deepEqual(records.find(r=>r.chunks).chunks[0].narrationSources.map(r=>r.sourceText),['天黑。','起风。']);
     assert.equal(records.filter(r=>r.narrationOwner).length,1);
     const stored=await open(pieces,{}, {archived:true});
     const second=await stored.group(1);
@@ -125,4 +126,18 @@ test('stored-only playback after switching layout uses an existing whole-reply r
             });
         }
     }
+});
+
+test('stored-only playback selects a complete alternate when only the first preferred paragraph was saved',async t=>{
+    const {open,play,speech,records}=environment(t);
+    const pieces=[piece('雨歇。'),piece('夜深。')];
+    const continuous=await play(await open(pieces),2);
+    await play(await open(pieces,{continuousNarration:'off'}),2);
+    const interrupted=[...records].find(([,r])=>r.chunks?.[0].text==='夜深。');
+    assert.ok(interrupted);
+    records.delete(interrupted[0]);
+    const count=speech.length;
+    const replay=await open(pieces,{continuousNarration:'off'},{archived:true});
+    assert.deepEqual(await play(replay,2),continuous);
+    assert.equal(speech.length,count);
 });

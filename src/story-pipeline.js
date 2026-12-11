@@ -262,7 +262,8 @@ function mergeStoryNarration(groups,slots){
         const rows=members.map(p=>slots[p.anchor].chunks[0]);
         const text=rows.map(r=>r.text).join('\n');
         const speech=rows.map(r=>r.tts?.text || r.text).join('\n');
-        const merged={...row,text,narrationSpan:[members[0].anchor,members.at(-1).anchor]};
+        const merged={...row,text,narrationSpan:[members[0].anchor,members.at(-1).anchor],
+            narrationSources:rows.map(r=>({sourceText:r.sourceText ?? r.text,tone:r.tone}))};
         if(speech!==text || row.tts?.text)merged.tts={...row.tts,text:speech};
         slots[members[0].anchor].chunks=[merged];
     }
@@ -367,13 +368,31 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
     if(archived && paragraphs.length){
         // Choose one recording layout for this whole replay. Mixing individual
         // clips and group clips halfway through could repeat a paragraph.
-        const normal=paragraphs[0].recordingKey;
-        const available=async(rows,key)=>Boolean((rows?.[key] || await library.record(key))?.chunks?.length);
-        if(!await available(archivedRows,continuous ? await groupedKey(0) : normal)){
-            const alternateMode=continuous ? cfg.mode : groupedMode;
-            const rows=archive && await library.readStoryArchive(archive.key,alternateMode);
-            if(await available(rows,continuous ? normal : await groupedKey(0))){
-                continuous=!continuous;archiveMode=alternateMode;archivedRows=rows;
+        const alternateMode=continuous ? cfg.mode : groupedMode;
+        const alternate=archive && await library.readStoryArchive(archive.key,alternateMode);
+        async function storedAt(rows,grouped,i){
+            const key=grouped ? await groupedKey(i) : paragraphs[i].recordingKey;
+            return rows?.[key] || await library.record(key);
+        }
+        // An interrupted recording may have a valid opening clip in both layouts.
+        // Count consecutive playable paragraphs, skipping the tail of each joined clip.
+        async function playablePrefix(rows,grouped,first){
+            let i=0,rec=first;
+            while(rec?.chunks?.length && rec.chunks.every((_,n)=>rec.hashes?.[n])){
+                const end=grouped ? rec.chunks[0].narrationSpan?.[1] ?? i : i;
+                if(!Number.isInteger(end) || end<i || end>=paragraphs.length)break;
+                i=end+1;
+                if(i===paragraphs.length)break;
+                rec=await storedAt(rows,grouped,i);
+            }
+            return i;
+        }
+        const alternativeFirst=await storedAt(alternate,!continuous,0);
+        if(alternativeFirst?.chunks?.length){
+            const first=await storedAt(archivedRows,continuous,0);
+            const preferredCount=await playablePrefix(archivedRows,continuous,first);
+            if(preferredCount<paragraphs.length && await playablePrefix(alternate,!continuous,alternativeFirst)>preferredCount){
+                continuous=!continuous;archiveMode=alternateMode;archivedRows=alternate;
             }
         }
     }

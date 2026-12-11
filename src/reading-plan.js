@@ -368,6 +368,7 @@ export function finishPlan(units, answer, mode, candidates, meeting=false, guide
         }
         const text=canShorten ? summary : unit.text;
         return { ...unit,...(modelSpeaker && {dialogue}), speaker, aliasFor,...(guide && {voiceGuide:guide}), text,
+            ...(canShorten && {sourceText:unit.text}),
             ...(alias && {alias,...(unit.speakerId && {aliasSpeakerId:unit.speakerId})}),
             ...(modelSpeaker && unit.speakerId && speaker!==unit.name && {speakerId:undefined}),
             language, tone: String(row.tone || '').slice(0,100),
@@ -558,6 +559,6 @@ function parsedReadingPlan(raw,units,settings,candidates,maintain,books,storySpe
     if (settings.requireAll && answer.length!==units.length) throw new Error('提取模型返回的段落数与本轮原文不一致。');
     const plan=finishPlan(units,answer,settings.mode,candidates,settings.meeting,maintain?books:null,storySpeaker);
     op?.add('parsed',plan);
-    op?.add('lines',plan.map(r=>({anchor:r.anchor,sourceText:r.text,speaker:r.speaker,tone:r.tone,language:r.language})));
+    op?.add('lines',plan.map(r=>({anchor:r.anchor,sourceText:r.sourceText??r.text,speaker:r.speaker,tone:r.tone,language:r.language})));
     return plan;
 }

@@ -1,4 +1,4 @@
-import { beginRawDebug, rawDebugError, rawHttpDebugError, rawDebugCache } from './raw-debug.js';
+import { beginRawDebug, rawDebugError, rawHttpDebugError, rawDebugCache, readRawDebugEnabled } from './raw-debug.js';
 // A workflow owns its node names. Only the chosen scalar input values change.
 const workflowInputs = {
     text:['台词',['text','input','target_text','tts_text']],
@@ -337,6 +337,7 @@ async function submitReadingWorkflow(flow,{settings,profile={},text,tone,languag
     async function referenceFile(profile){
         const voice=profile.voice || settings.voice || '';
         if(!profile.referenceAudio)return comfyReferencePath(voice);
+        op?.omitAudio?.(profile.referenceAudio);
         if(uploaded.has(profile.referenceAudio))return uploaded.get(profile.referenceAudio);
         const raw=Uint8Array.from(atob(profile.referenceAudio),c=>c.charCodeAt(0));
         const head=String.fromCharCode(...raw.subarray(0,4));
@@ -517,7 +518,7 @@ async function wholeMeetingClip(plan,runtime){
         speakers.push(row.turnSpeaker ?? id);
         const slot=roles.get(id),profile=cast[slot-1].profile;
         const marked=plainSpeechText(row.tts?.text);
-        originalTexts.push(row.text);
+        originalTexts.push(row.sourceText??row.text);
         lines.push({slot,speaker:row.speaker,language:row.language,tone:row.tone,text:marked || plainSpeechText(row.text),anchor:row.anchor,
             fishScript:marked,
             control:speechDirection(row,profile,settings,roundConfig,row.language || profile.language)});
@@ -528,7 +529,7 @@ async function wholeMeetingClip(plan,runtime){
     const paced=lines.map((line,i)=>({...line,pauseBeforeMs:i>0 && speakers[i]!==speakers[i-1]?pauseMs:0}));
     const hash=paced.some(l=>l.pauseBeforeMs)?await readingHash([originalHash,paced.map(l=>l.pauseBeforeMs)]):originalHash;
     const cached=await library.clip(hash);
-    signal.throwIfAborted();if(cached){diagnosticEvent('cache','hit',{mode:'whole'});rawDebugCache(runtime.debugScope,lines);return cached;}
+    signal.throwIfAborted();if(cached){diagnosticEvent('cache','hit',{mode:'whole'});if(readRawDebugEnabled())rawDebugCache(runtime.debugScope,lines.map((l,i)=>({...l,sourceText:originalTexts[i]})));return cached;}
     const clip=await callComfyWorkflow(cfg.roundWorkflow,{settings,key:await runtime.key,signal,debugScope:runtime.debugScope,round:{lines:paced,cast,originalTexts}});
     signal.throwIfAborted();await library.saveClip(hash,clip,cfg);return clip;
 }

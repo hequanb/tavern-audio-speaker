@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 const code=await readFile(new URL('../index.js',import.meta.url),'utf8');
 const api=new Function(code.slice(0,code.indexOf('export function onActivate'))+
-    '\nreturn {use:j=>{rawDebugLive=j},extractPlan,readingModel,debugClean,renderSpeech,debugAnchors,queryRawDebug};')();
+    '\nreturn {use:j=>{rawDebugLive=j},extractPlan,readingModel,debugClean,rawRequestRedactor,renderSpeech,debugAnchors,queryRawDebug};')();
 
 function capture(){
     const rows=[];
     api.use({enabled:true,begin(stage,scope,anchors=[],meta){
         const row={stage,scope,anchors,meta,events:[]};rows.push(row);
-        return {add(type,data,err,secrets,omitted){row.events.push({type,data:api.debugClean(data,secrets,omitted),err});}};
+        const redactor=api.rawRequestRedactor();
+        return {add(type,data,err,secrets,omitted){row.events.push({type,data:redactor.clean(data,secrets,omitted),err});},omitAudio:redactor.omitAudio};
     }});
     return rows;
 }
@@ -56,6 +57,75 @@ test('speech log captures the actual wire input, respects a translated sentence 
     assert.deepEqual(req,payload);assert.equal(row.scope,'scope-a');assert.deepEqual(row.anchors,[5]);
     assert.equal(l.ttsText,'こんにちは。');assert.equal(l.speaker,'小林');assert.equal(l.instructions,'压低声音');
     assert.equal(JSON.stringify(row).includes('test-secret'),false);
+});
+
+test('summarized narration keeps the original source for extraction and actual speech projections',async t=>{
+    const events=capture();t.after(()=>api.use(undefined));
+    const text='城门边堆着货物，远处传来一声梆子响。',summary='门外传来梆子声。';
+    const [segment]=await api.extractPlan([{anchor:3,text,dialogue:false,name:'',offset:0}],[],[],{mode:'summary',storyBatch:true,requireAll:true,debugScope:'floor'},
+        ()=>JSON.stringify([{id:0,speaker:'',summary,tone:'轻声',tts:{instructions:'句尾轻收'}}]));
+    assert.equal(segment.text,summary);
+    let wire;
+    t.mock.method(globalThis,'fetch',async(url,{body})=>{
+        wire=JSON.parse(body);const wav=Buffer.alloc(44);wav.write('RIFF');wav.write('WAVE',8);
+        return new Response(wav,{headers:{'content-type':'audio/wav'}});
+    });
+    await api.renderSpeech(segment,{voice:'voice'},{endpoint:'https://speech.example.test/v1/audio/speech',model:'test',voice:'default'},
+        {engine:'vox'},'',new AbortController().signal,'floor');
+    const line=row=>row.events.find(e=>e.type==='lines').data[0];
+    assert.equal(wire.input,summary);
+    assert.equal(line(events[0]).sourceText,text);assert.equal(line(events[1]).sourceText,text);
+    assert.equal(line(events[1]).ttsText,summary);
+});
+
+test('joined narration selects each paragraph source and tone alongside the shared wire text',async t=>{
+    t.after(()=>api.use(undefined));
+    const lines=[{anchors:[3,4],anchor:3,ttsText:'整组台词',instructions:'本组用首段的演法',
+        narrationSources:[{sourceText:'第一段原文',tone:'平缓'},{sourceText:'第二段原文',tone:'压低声音'}]}];
+    api.use({enabled:true,list:async()=>[{id:1,state:'response',stage:'tts.comfy',lines}]});
+    const inspected=(await api.queryRawDebug('floor',4)).lines[0];
+    assert.equal(inspected.sourceText,'第二段原文');assert.equal(inspected.tone,'压低声音');
+    assert.equal(inspected.ttsText,'整组台词');assert.equal(inspected.instructions,'本组用首段的演法');
+});
+
+test('single-line inspector loads only its selected request, including owned IDs outside the recent page',async t=>{
+    t.after(()=>api.use(undefined));
+    const key=JSON.stringify(['reply-a',2]), other=JSON.stringify(['reply-b',2]), nearby=JSON.stringify(['reply-a',3]);
+    const requests=new Map(Array.from({length:52},(_,i)=>[i+1,{id:i+1,stage:'llm.story',anchors:[key],lines:[]}]));
+    requests.set(99,{id:99,anchors:[other],lines:[]});requests.set(100,{id:100,anchors:[nearby],lines:[]});
+    const reads=[];
+    api.use({enabled:true,list:async(limit,errors,anchor)=>[...requests.values()].reverse()
+        .filter(r=>r.anchors.includes(anchor)).slice(0,limit).map(({anchors,...r})=>r),
+        request:async id=>requests.get(id),events:async id=>{reads.push(id);return [{type:'response',data:'body-'+id}];}});
+    const inspect=options=>api.queryRawDebug('reply-a',2,options);
+    assert.equal((await inspect({})).records.length,50);assert.deepEqual(reads,[]);
+    let result=await inspect({detail:true});assert.equal(result.selectedRequestId,52);
+    assert.deepEqual(result.records.filter(r=>r.events).map(r=>r.id),[52]);
+    result=await inspect({detail:true,requestId:51});assert.equal(result.selectedRequestId,51);
+    result=await inspect({detail:true,requestId:1});assert.equal(result.selectedRequestId,1);
+    assert.deepEqual(result.records.find(r=>r.id===1).events,[{type:'response',data:'body-1'}]);
+    for(const id of [99,100,1234,0,null,'51']){
+        result=await inspect({detail:true,requestId:id});
+        assert.equal(result.selectedRequestId,null);assert.ok(result.records.every(r=>r.events===undefined));
+    }
+    assert.deepEqual(reads,[52,51,1]);
+});
+
+test('a validation error echoing the submitted reference audio in a custom field is redacted',async t=>{
+    const ops=capture();t.after(()=>api.use(undefined));
+    const sample='QUJD'.repeat(32),secret='sample-fixture-key';
+    const config={method:'POST',body:{line:'{{segment.text}}',clip:'{{voice.referenceAudio}}'}};
+    t.mock.method(globalThis,'fetch',async(url,{body})=>{
+        assert.equal(JSON.parse(body).clip,sample);
+        return Response.json({detail:[{loc:['body','clip'],input:sample,context:'mock-key='+secret}]},{status:422});
+    });
+    await assert.rejects(api.renderSpeech({anchor:0,text:'测试。'},{voice:'role',referenceAudio:sample},
+        {endpoint:'https://speech.example.test/v1',model:'test',voice:'default'},{engine:'vox',template:JSON.stringify(config)},
+        secret,new AbortController().signal,'floor'),/422/);
+    assert.equal(ops.length,1);
+    const stored=JSON.stringify(ops[0].events);
+    assert.ok(!stored.includes(sample));assert.ok(!stored.includes(secret));
+    assert.equal(JSON.parse(ops[0].events.find(r=>r.type==='HTTP 422').data).detail[0].input,'[audio omitted]');
 });
 
 test('binary audio and credentials are excluded while node links and model control text stay inspectable',()=>{

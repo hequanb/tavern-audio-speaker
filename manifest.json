@@ -4,7 +4,7 @@
   "dependencies": [],
   "js": "index.js",
   "author": "bryan",
-  "version": "0.5.69-dev.1",
+  "version": "0.5.69-dev.2",
   "auto_update": false,
   "hooks": {
     "activate": "onActivate",
