@@ -21,7 +21,7 @@ function makeReadingDebugLookup({chatId,latestMessage,meetingProgressKey}){
             const msg=latestMessage(data.floor);
             if(!msg?.mes||msg.is_user||msg.is_system)return empty();
             const body=publishedStory(msg.mes);
-            const indices=nativeAnchorMap(data.rows,body);
+            const indices=nativeAnchorMap(data.rows,body,data.formats);
             if(data.anchor>=indices.length)return empty();
             const source={raw:msg.mes,identity:storyMessageIdentity(chat,msg,data.floor),pieces:indices.map(i=>body[i])};
             scope=await storyLayoutDebugScope(source);

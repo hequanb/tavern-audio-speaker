@@ -22,6 +22,7 @@ export function publishedStory(raw) {
     if (!hidden.length) plain += content.slice(position);
     const pieces = [];
     const add = (name, text) => {
+        if (!name) text = text.replace(/^[ \t]*>+(?=\s|[\p{L}“「『])/u, '');
         text = text.replace(/^[ \t]*(?:#{1,6}|>)\s+/gmu,'').replace(/\*\*([^*]+)\*\*/gu,'$1').trim();
         if (text) pieces.push({ name, text });
     };

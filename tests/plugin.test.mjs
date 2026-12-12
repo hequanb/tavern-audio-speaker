@@ -733,7 +733,8 @@ test('the public plugin answers the story bridge and reads only verified visible
     let reading;
     const release=api.attachStoryReadingBridge({
         panel,eventSource,line:()=>50,
-        latestMessage:floor=>floor===3?{mes:'<content>[记录|藏起来。]\n雨停了。\n[队长|跟我来。]</content>',swipe_id:2}:null,
+        latestMessage:floor=>floor===3?{mes:'<content>[记录|藏起来。]\n雨停了。\n[队长|跟我来。]</content>',swipe_id:2}:
+            floor===4?{mes:'> 风起。\n>>雨落。\n1. 上楼。\n2) 敲门。\n- 等候。'}:null,
         active:()=>reading,
         start(control,follow,anchor,restore,stored){
             reading={control,follow,target:anchor,played:new Set()};
@@ -774,6 +775,17 @@ test('the public plugin answers the story bridge and reads only verified visible
         assert.deepEqual(messages.at(-1),{type:type+':status',id:'test',anchor:1,paragraphState:'已存录音'});
         send('close',{switching:true});
         assert.deepEqual(stops,[['已停止。',true]]);
+        const formatted={mode:'follow',floor:4,anchor:3,rows:['风起。','雨落。','上楼。','敲门。','等候。'],
+            formats:['quote','quote','ol','ol','ul']};
+        send('open',{...formatted,formats:undefined});
+        assert.match(messages.at(-1).message,/尚未对齐/);
+        send('open',{...formatted,rows:['风起。','雨落。','上楼。','改过的台词。','等候。']});
+        assert.match(messages.at(-1).message,/尚未对齐/);
+        assert.equal(starts.length,3);
+        send('open',formatted);
+        assert.deepEqual(starts[3],{follow:true,anchor:3,restore:false,stored:false});
+        assert.deepEqual(reading.control.snapshot.map(p=>p.text),['风起。','雨落。','1. 上楼。','2) 敲门。','- 等候。']);
+        assert.deepEqual(api.publishedStory('>5\n[队长|>>保留。]').map(p=>p.text),['>5','>>保留。']);
     }finally{release();}
     assert.equal(eventSource.listenerCount(type),0);
     assert.equal(listeners.size,0);
