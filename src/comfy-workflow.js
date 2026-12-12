@@ -489,9 +489,11 @@ async function submitReadingWorkflow(flow,{settings,profile={},text,tone,languag
             if(!blob.size)throw new Error('ComfyUI 返回了空音频。');
             return blob.slice(0,blob.size,voiceAudioTypes[file.filename.split('.').pop().toLowerCase()]);
         }
-        const readOutput=id=>traceDiagnostic('comfy.output',()=>audioFile(id)).catch(error=>{rawDebugError(op,error);throw error;});
+        const readOutput=id=>traceDiagnostic('comfy.output',()=>audioFile(id));
         if(!batch)return await readOutput(outputs[0]);
-        return await Promise.allSettled(outputs.map(readOutput));
+        const results=await Promise.allSettled(outputs.map(readOutput));
+        for(const result of results)if(result.status==='rejected')rawDebugError(op,result.reason);
+        return results;
     }finally{
         if(job && !done && stop.aborted)void fetch(base+'/queue',{method:'POST',credentials:'omit',redirect:'error',
             headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({delete:[job]}),signal:AbortSignal.timeout(4000)}).catch(()=>{});

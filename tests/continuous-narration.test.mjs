@@ -10,7 +10,7 @@ function environment(t,{maxChars=70,archive=false,llm=false}={}){
     const clips=new Map(),records=new Map(),archives=new Map(),speech=[],analysis=[];
     const library={
         record:key=>records.get(key),saveRecord:(key,value)=>records.set(key,structuredClone(value)),
-        clip:key=>clips.get(key),saveClip:(key,blob)=>clips.set(key,blob)
+        hasClip:key=>clips.has(key),clip:key=>clips.get(key),saveClip:(key,blob)=>clips.set(key,blob)
     };
     if(archive)Object.assign(library,{
         pinStory(){},readStoryArchive:(_,mode)=>archives.get(mode),
@@ -54,7 +54,7 @@ function environment(t,{maxChars=70,archive=false,llm=false}={}){
         await reader.complete;await reader.archiveResult;
         return performance;
     }
-    return {open,play,speech,analysis,archives,records};
+    return {open,play,speech,analysis,archives,records,clips};
 }
 const piece=text=>({name:'',text});
 
@@ -140,4 +140,17 @@ test('stored-only playback selects a complete alternate when only the first pref
     const replay=await open(pieces,{continuousNarration:'off'},{archived:true});
     assert.deepEqual(await play(replay,2),continuous);
     assert.equal(speech.length,count);
+});
+
+test('stored replay recovers the other layout when an indexed audio file is missing',async t=>{
+    const {open,play,speech,archives,clips}=environment(t,{archive:true});
+    const pieces=[piece('雨歇。'),piece('夜深。')];
+    const grouped=await play(await open(pieces),2);
+    await play(await open(pieces,{continuousNarration:'off'}),2);
+    const second=Object.values(archives.get('original')).find(row=>row.chunks?.[0].text==='夜深。');
+    assert.ok(clips.delete(second.hashes[0]));
+    const calls=speech.length;
+    const reader=await open(pieces,{continuousNarration:'off'},{archived:true});
+    assert.deepEqual(await play(reader,2),grouped);
+    assert.equal(speech.length,calls);
 });

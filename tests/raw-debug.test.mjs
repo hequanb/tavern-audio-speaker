@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 const code=await readFile(new URL('../index.js',import.meta.url),'utf8');
 const api=new Function(code.slice(0,code.indexOf('export function onActivate'))+
-    '\nreturn {use:j=>{rawDebugLive=j},extractPlan,readingModel,debugClean,rawRequestRedactor,renderSpeech,debugAnchors,queryRawDebug};')();
+    '\nreturn {use:j=>{rawDebugLive=j},extractPlan,readingModel,debugClean,rawRequestRedactor,renderSpeech,debugAnchors,queryRawDebug,importComfyWorkflow,runComfyWorkflow};')();
 
 function capture(){
     const rows=[];
@@ -172,4 +172,29 @@ test('ComfyUI aggregate debug lines match the graph submitted for each output in
         assert.equal(line.ttsText,input.text);assert.equal(line.instructions,input.control_instruction);
         assert.equal(line.reference,wire.prompt[input.reference_audio[0]].inputs.audio);
     }
+});
+
+test('ComfyUI records each failed output once for single and batch requests', async t=>{
+    const rows=capture();t.after(()=>api.use(undefined));
+    const name='VoxCPM2-朗读-API.json';
+    const graph=JSON.parse(await readFile(new URL('../comfyui/workflows/'+name,import.meta.url),'utf8'));
+    const flow=api.importComfyWorkflow(graph,name);
+    const settings={transport:'comfy',endpoint:'http://127.0.0.1:8189',model:'VoxCPM2',voice:'fixture.flac'};
+    const line={text:'台词',tone:'平缓',profile:{voice:'fixture.flac'},language:'zh'};
+    let outputs;
+    t.mock.method(globalThis,'fetch',async(url,req)=>{
+        switch(new URL(url).pathname){
+            case '/prompt':
+                outputs=Object.fromEntries(Object.entries(JSON.parse(req.body).prompt)
+                    .filter(([,node])=>node.class_type==='PreviewAudio').map(([id])=>[id,{audio:[{filename:'clip.flac'}]}]));
+                return Response.json({prompt_id:'job'});
+            case '/history/job':return Response.json({job:{status:{status_str:'success'},outputs}});
+            case '/view':return new Response('');
+            default:throw new Error('Unexpected URL '+url);
+        }
+    });
+    await assert.rejects(api.runComfyWorkflow(flow,{settings,...line}),/空音频/);
+    const batch=await api.runComfyWorkflow(flow,{settings,batch:[line,line]});
+    assert.ok(batch.every(item=>item.status==='rejected' && /空音频/.test(item.reason.message)));
+    assert.deepEqual(rows.map(r=>r.events.filter(e=>e.type==='error').length),[1,2]);
 });

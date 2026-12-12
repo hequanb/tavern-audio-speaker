@@ -429,6 +429,10 @@ export function openReadingLibrary(view, onDirectoryBlocked = () => {}, onStorag
                 : diskWrite(key+'.json',JSON.stringify(data),folder),
             () => recording ? browserRecording(key,data) : remember(key,data));
         },
+        async hasClip(key) {
+            return withStorage(async folder=>Boolean(await diskClip(key,folder)),
+                async()=>await transaction('clips','readonly',s=>s.getKey(key))!==undefined);
+        },
         async clip(key) {
             return withStorage(folder => diskClip(key,folder),
                 async () => (await transaction('clips','readonly',s => s.get(key)))?.blob);

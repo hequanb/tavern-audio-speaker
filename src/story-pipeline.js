@@ -379,6 +379,8 @@ async function openStoryPipeline(source,runtime,{startAnchor=0,archived=false,on
         async function playablePrefix(rows,grouped,first){
             let i=0,rec=first;
             while(rec?.chunks?.length && rec.chunks.every((_,n)=>rec.hashes?.[n])){
+                // Reply archives retain their index if a disk file is removed independently.
+                if(rows && !(await Promise.all(rec.chunks.map((_,n)=>library.hasClip(rec.hashes[n])))).every(Boolean))break;
                 const end=grouped ? rec.chunks[0].narrationSpan?.[1] ?? i : i;
                 if(!Number.isInteger(end) || end<i || end>=paragraphs.length)break;
                 i=end+1;
