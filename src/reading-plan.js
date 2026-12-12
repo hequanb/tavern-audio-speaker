@@ -535,6 +535,24 @@ export async function extractPlan(sourceUnits, candidates, books, settings, runM
     }catch(error){rawDebugError(op,error);throw error;}
 }
 
+// A built-in verbatim reading can receive traditional characters for simplified
+// source text (or vice versa). Preserve source glyphs only at aligned Han
+// positions. A different length, punctuation or other script is ambiguous.
+function restoreVoxSourceCharacters(source, parts) {
+    const characters=Array.from(speechLiteral(source));
+    let cursor=0, compatible=true;
+    const corrected=parts.map(part=>part.text.replace(/\[[A-Za-z][A-Za-z0-9 _-]{0,63}\]|./gsu,token=>{
+        if(token.startsWith('[') && token.length>1)return token;
+        const original=characters[cursor++];
+        if(token===original)return token;
+        if(/\p{Script=Han}/u.test(token) && original && /\p{Script=Han}/u.test(original))return original;
+        compatible=false;
+        return token;
+    }));
+    if(compatible && cursor===characters.length)
+        parts.forEach((part,i)=>{part.text=corrected[i];});
+}
+
 function parsedReadingPlan(raw,units,settings,candidates,maintain,books,storySpeaker,op){
     op?.add('content',raw);
     let json=String(raw).trim().replace(/^```(?:json)?\s*|\s*```$/giu,'');
@@ -558,6 +576,14 @@ function parsedReadingPlan(raw,units,settings,candidates,maintain,books,storySpe
     if (!Array.isArray(answer)) throw new Error('提取模型没有返回段落数组。');
     if (settings.requireAll && answer.length!==units.length) throw new Error('提取模型返回的段落数与本轮原文不一致。');
     const plan=finishPlan(units,answer,settings.mode,candidates,settings.meeting,maintain?books:null,storySpeaker);
+    if(settings.engine==='vox' && settings.voxPerformance && settings.promptPreset?.id==='builtin-vox'){
+        const localized=new Set(candidates.filter(actor=>actor.language).flatMap(actor=>[actor.name,...(actor.aliases || [])]));
+        for(const row of plan){
+            if(!row.tts || !/^zh(?:-|$)/iu.test(row.language) || localized.has(row.speaker) || localized.has(row.name))continue;
+            if(row.tts.text && row.tts.text!==row.text)restoreVoxSourceCharacters(row.text,[row.tts]);
+            if(row.tts.segments)restoreVoxSourceCharacters(row.text,row.tts.segments);
+        }
+    }
     op?.add('parsed',plan);
     op?.add('lines',plan.map(r=>({anchor:r.anchor,sourceText:r.sourceText??r.text,speaker:r.speaker,tone:r.tone,language:r.language})));
     return plan;

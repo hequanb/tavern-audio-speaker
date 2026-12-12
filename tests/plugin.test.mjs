@@ -169,6 +169,31 @@ test('an inferred speaker without a nearby name follows a changed preferred lang
     assert.equal(requests.length,requestCount);
 });
 
+test('the built-in Vox preset keeps Chinese source characters in speech without changing authored text',async()=>{
+    const base={mode:'original',voxPerformance:true,engine:'vox',promptPreset:{id:'builtin-vox'}};
+    const unit={anchor:0,offset:0,name:'巡夜人',dialogue:true,text:'小心台阶。'};
+    const read=async(settings,row,source=unit,actors=[])=>{
+        const [line]=await api.extractPlan([source],actors,[],{...base,...settings},async()=>JSON.stringify([{id:0,language:'zh-CN',...row}]));
+        return line.tts;
+    };
+    const voice={text:'小心臺階。',instructions:'轻声提醒'};
+    assert.deepEqual(await read({meeting:true},{tts:voice}),{...voice,text:unit.text});
+    const segmented={text:'[sigh]小心臺階。',instructions:'温和',segments:[
+        {text:'[sigh]小心',instructions:'轻声'},{text:'臺階。',instructions:'慢些'}]};
+    assert.deepEqual(await read({storyBatch:true},{tts:segmented}),{...segmented,text:'[sigh]小心台阶。',
+        segments:[segmented.segments[0],{...segmented.segments[1],text:'台阶。'}]});
+    const narrator={...unit,name:'',dialogue:false,text:'夜色深了，楼梯上落着雨。'};
+    assert.deepEqual(await read({mode:'summary',storyBatch:true},{speaker:'',summary:'台阶湿了。',tts:{text:'[sigh]臺階濕了。'}},narrator),
+        {text:'[sigh]台阶湿了。'});
+    for(const language of ['zh-Hant','ja']){
+        const translated={text:language==='ja'?'足元に気をつけて。':'小心臺階。'};
+        assert.deepEqual(await read({storyBatch:true},{speaker:unit.name,language,tts:translated},unit,[{name:unit.name,language}]),translated);
+    }
+    assert.deepEqual(await read({promptPreset:{id:'custom',systems:{meeting:'请用繁体字'}},meeting:true},{tts:voice}),voice);
+    const fish={text:'[whispering]小心臺階。'};
+    assert.deepEqual(await read({engine:'fish',voxPerformance:false,promptPreset:{id:'builtin-fish'}},{tts:fish}),fish);
+});
+
 test('localized character names can use the configured language candidate reference',async()=>{
     const units=['早安。','闭眼倒在门口。','快走。','可以。','请进。','跟我走。'].map((text,anchor)=>({
         anchor,offset:0,text,name:'柜台小姐',dialogue:true
